@@ -1,0 +1,738 @@
+"""Bot Discord de guilde : soldes, raids, enchères sur le loot et partage des gains.
+
+Lancer :  python bot.py      (le token se met dans le fichier .env, voir LISEZMOI.md)
+"""
+import asyncio
+import os
+import re
+
+import discord
+from discord import app_commands
+from discord.ext import tasks
+from dotenv import load_dotenv
+
+import albion
+from guilde_db import BANQUE, GuildDB
+
+load_dotenv()
+TOKEN = os.getenv("DISCORD_TOKEN", "")
+GUILD_ID = os.getenv("GUILD_ID", "").strip()
+MONNAIE = os.getenv("MONNAIE", "silver")
+
+db = GuildDB(os.path.join(os.path.dirname(os.path.abspath(__file__)), "guilde.db"))
+lock = asyncio.Lock()  # une seule enchère traitée à la fois -> pas de bug de double mise
+
+intents = discord.Intents.default()  # inclut les salons vocaux (pour /raid vocal)
+client = discord.Client(intents=intents)
+tree = app_commands.CommandTree(client)
+ADMIN = discord.Permissions(manage_guild=True)  # "Gérer le serveur" = officiers
+
+
+def m(n):
+    return f"**{n:,}** {MONNAIE}".replace(",", " ")
+
+
+def who(u):
+    return "la banque de guilde" if u == BANQUE else f"<@{u}>"
+
+
+# ============================================================ affichage enchère
+def auction_embed(a):
+    top = db.top_bid(a["id"])
+    raid = db.get_raid(a["guild_id"], a["raid_id"])
+    members = db.members(a["raid_id"])
+    colors = {"open": 0xF1C40F, "done": 0x2ECC71, "unsold": 0x95A5A6, "cancelled": 0xE74C3C}
+    e = discord.Embed(title=f"🪙 Enchère #{a['id']} : {a['item']}", color=colors[a["status"]])
+    e.add_field(name="Raid", value=f"#{raid['id']} {raid['name']} ({len(members)} participants)"
+                if raid else "raid supprimé")
+    if a["status"] == "open":
+        e.add_field(name="Meilleure offre",
+                    value=f"{m(top['amount'])} par <@{top['user_id']}>" if top else "aucune")
+        e.add_field(name="Mise minimum", value=m(db.next_min(a)))
+        e.add_field(name="Fin", value=f"<t:{int(a['end_at'])}:R>", inline=False)
+        e.set_footer(text="Clique sur un bouton ou tape /encherir. Une mise dans les 30 dernières "
+                          "secondes prolonge de 30 s.")
+    elif a["status"] == "done":
+        e.add_field(name="Gagnant", value=f"<@{a['winner_id']}> pour {m(a['price'])}")
+        share = a["price"] // len(members) if members else 0
+        e.add_field(name="Partage", value=f"{m(share)} par participant")
+    elif a["status"] == "unsold":
+        e.description = "Personne n'a misé."
+    else:
+        e.description = "Enchère annulée."
+    return e
+
+
+class BidButton(discord.ui.DynamicItem[discord.ui.Button],
+                template=r"bid:(?P<aid>\d+):(?P<kind>min|custom)"):
+    """Boutons sous l'enchère. Ils marchent même après un redémarrage du bot."""
+
+    def __init__(self, aid: int, kind: str):
+        if kind == "min":
+            btn = discord.ui.Button(label="Miser le minimum", emoji="⬆️",
+                                    style=discord.ButtonStyle.success, custom_id=f"bid:{aid}:min")
+        else:
+            btn = discord.ui.Button(label="Choisir ma mise", emoji="✏️",
+                                    style=discord.ButtonStyle.primary, custom_id=f"bid:{aid}:custom")
+        super().__init__(btn)
+        self.aid, self.kind = aid, kind
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["aid"]), match["kind"])
+
+    async def callback(self, interaction: discord.Interaction):
+        if self.kind == "custom":
+            await interaction.response.send_modal(BidModal(self.aid))
+            return
+        a = db.get_auction(self.aid)
+        if not a:
+            await interaction.response.send_message("Enchère introuvable.", ephemeral=True)
+            return
+        await do_bid(interaction, self.aid, db.next_min(a))
+
+
+def auction_view(aid):
+    v = discord.ui.View(timeout=None)
+    v.add_item(BidButton(aid, "min"))
+    v.add_item(BidButton(aid, "custom"))
+    return v
+
+
+class BidModal(discord.ui.Modal, title="Enchérir"):
+    montant = discord.ui.TextInput(label="Ta mise", placeholder="ex : 150", max_length=12)
+
+    def __init__(self, aid):
+        super().__init__()
+        self.aid = aid
+
+    async def on_submit(self, interaction: discord.Interaction):
+        txt = self.montant.value.replace(" ", "")
+        if not txt.isdigit():
+            await interaction.response.send_message("Écris juste un nombre 🙂", ephemeral=True)
+            return
+        await do_bid(interaction, self.aid, int(txt))
+
+
+async def refresh_message(a):
+    """Met à jour le message de l'enchère dans le salon."""
+    if not a["channel_id"]:
+        return
+    try:
+        ch = client.get_channel(a["channel_id"]) or await client.fetch_channel(a["channel_id"])
+        view = auction_view(a["id"]) if a["status"] == "open" else None
+        await ch.get_partial_message(a["message_id"]).edit(embed=auction_embed(a), view=view)
+    except discord.HTTPException:
+        pass
+
+
+async def do_bid(interaction: discord.Interaction, aid: int, amount: int):
+    async with lock:
+        before = db.top_bid(aid)
+        ok, msg = db.place_bid(interaction.guild_id, aid, interaction.user.id, amount)
+    await interaction.response.send_message(msg, ephemeral=True)
+    if ok:
+        a = db.get_auction(aid)
+        await refresh_message(a)
+        if before and before["user_id"] != interaction.user.id and a["channel_id"]:
+            ch = client.get_channel(a["channel_id"])
+            if ch:
+                await ch.send(f"<@{before['user_id']}> tu as été dépassé sur **{a['item']}** "
+                              f"({m(amount)} par {interaction.user.mention}).",
+                              allowed_mentions=discord.AllowedMentions(users=True))
+
+
+async def close_auction(aid):
+    async with lock:
+        res = db.finish(aid)
+    if not res:
+        return None
+    a = db.get_auction(aid)
+    await refresh_message(a)
+    ch = client.get_channel(a["channel_id"]) if a["channel_id"] else None
+    if ch:
+        if res["status"] == "unsold":
+            await ch.send(f"⌛ Enchère #{aid} **{res['item']}** : personne n'a misé.")
+        else:
+            txt = (f"🎉 <@{res['winner']}> remporte **{res['item']}** pour {m(res['price'])} !\n"
+                   f"💰 {len(res['members'])} participants reçoivent chacun {m(res['share'])}.")
+            if res["rest"]:
+                txt += f" (reste de {m(res['rest'])} pour la banque de guilde)"
+            if res["to_pay"] > 0:
+                txt += (f"\n🧾 <@{res['winner']}> doit payer {m(res['to_pay'])} **en jeu** à un officier. "
+                        f"Ensuite, l'officier tape `/gestion paiement`.")
+            await ch.send(txt)
+    return res
+
+
+@tasks.loop(seconds=5)
+async def auction_clock():
+    for aid in db.due_auctions():
+        await close_auction(aid)
+
+
+# ================================================================== soldes
+@tree.command(name="solde", description="Voir ton solde (ou celui d'un membre)")
+@app_commands.guild_only()
+@app_commands.describe(membre="Le membre à regarder (toi si vide)")
+async def solde(inter: discord.Interaction, membre: discord.Member | None = None):
+    u = membre or inter.user
+    bal = db.balance(inter.guild_id, u.id)
+    if bal < 0:
+        txt = f"{u.mention} doit {m(-bal)} à la guilde (à payer en jeu)."
+    else:
+        txt = f"La guilde doit {m(bal)} à {u.mention}."
+    await inter.response.send_message(txt, ephemeral=True,
+                                      allowed_mentions=discord.AllowedMentions.none())
+
+
+@tree.command(name="classement", description="Les plus riches de la guilde")
+@app_commands.guild_only()
+async def classement(inter: discord.Interaction):
+    rows = db.leaderboard(inter.guild_id)
+    if not rows:
+        await inter.response.send_message("Personne n'a encore de solde.")
+        return
+    medals = ["🥇", "🥈", "🥉"]
+    lines = [f"{medals[i] if i < 3 else f'`{i + 1}.`'} <@{r['user_id']}> : {m(r['amount'])}"
+             for i, r in enumerate(rows)]
+    bank = db.balance(inter.guild_id, BANQUE)
+    e = discord.Embed(title="🏆 Classement", description="\n".join(lines), color=0xF1C40F)
+    e.set_footer(text=f"Banque de guilde : {bank} {MONNAIE}")
+    await inter.response.send_message(embed=e, allowed_mentions=discord.AllowedMentions.none())
+
+
+@tree.command(name="dettes", description="Qui doit encore payer ses enchères en jeu")
+@app_commands.guild_only()
+async def dettes(inter: discord.Interaction):
+    rows = db.debts(inter.guild_id)
+    if not rows:
+        await inter.response.send_message("✅ Personne ne doit rien à la guilde.")
+        return
+    lines = [f"<@{r['user_id']}> doit {m(-r['amount'])}" for r in rows]
+    e = discord.Embed(title="🧾 À payer en jeu", description="\n".join(lines), color=0xE74C3C)
+    e.set_footer(text="Après paiement en jeu, un officier tape /gestion paiement")
+    await inter.response.send_message(embed=e, allowed_mentions=discord.AllowedMentions.none())
+
+
+@tree.command(name="historique", description="Les derniers mouvements d'argent")
+@app_commands.guild_only()
+@app_commands.describe(membre="Le membre à regarder (toi si vide)")
+async def historique(inter: discord.Interaction, membre: discord.Member | None = None):
+    u = membre or inter.user
+    rows = db.history(inter.guild_id, u.id)
+    if not rows:
+        await inter.response.send_message("Aucun mouvement.", ephemeral=True)
+        return
+    lines = [f"<t:{int(r['at'])}:d> `{r['delta']:+}` {r['reason']}" for r in rows]
+    e = discord.Embed(title=f"Historique de {u.display_name}", description="\n".join(lines))
+    await inter.response.send_message(embed=e, ephemeral=True)
+
+
+gestion = app_commands.Group(name="gestion", description="Gérer les soldes (officiers)",
+                             guild_only=True, default_permissions=ADMIN)
+
+
+@gestion.command(name="ajouter", description="Donner des pièces à un membre")
+@app_commands.describe(membre="Qui", montant="Combien", raison="Pourquoi (optionnel)")
+async def g_ajouter(inter: discord.Interaction, membre: discord.Member,
+                    montant: app_commands.Range[int, 1], raison: str = "ajout officier"):
+    new = db.add(inter.guild_id, membre.id, montant, f"{raison} (par {inter.user.display_name})")
+    await inter.response.send_message(f"✅ +{m(montant)} pour {membre.mention}. Nouveau solde : {m(new)}")
+
+
+@gestion.command(name="retirer", description="Retirer des pièces à un membre")
+@app_commands.describe(membre="Qui", montant="Combien", raison="Pourquoi (optionnel)")
+async def g_retirer(inter: discord.Interaction, membre: discord.Member,
+                    montant: app_commands.Range[int, 1], raison: str = "retrait officier"):
+    new = db.add(inter.guild_id, membre.id, -montant, f"{raison} (par {inter.user.display_name})")
+    await inter.response.send_message(f"✅ -{m(montant)} pour {membre.mention}. Nouveau solde : {m(new)}")
+
+
+@gestion.command(name="paiement", description="Un membre a payé sa dette en jeu")
+@app_commands.describe(membre="Qui a payé", montant="Combien (vide = toute sa dette)")
+async def g_paiement(inter: discord.Interaction, membre: discord.Member,
+                     montant: app_commands.Range[int, 1] | None = None):
+    debt = -db.balance(inter.guild_id, membre.id)
+    if debt <= 0:
+        await inter.response.send_message(f"{membre.mention} ne doit rien.", ephemeral=True)
+        return
+    montant = montant or debt
+    new = db.add(inter.guild_id, membre.id, montant,
+                 f"payé en jeu (reçu par {inter.user.display_name})")
+    reste = f"Il reste {m(-new)} à payer." if new < 0 else "Dette réglée ✅"
+    await inter.response.send_message(f"💵 {membre.mention} a payé {m(montant)} en jeu. {reste}")
+
+
+@gestion.command(name="payer", description="La guilde a versé en jeu ce qu'elle doit à un membre")
+@app_commands.describe(membre="Qui a reçu", montant="Combien (vide = tout son solde)")
+async def g_payer(inter: discord.Interaction, membre: discord.Member,
+                  montant: app_commands.Range[int, 1] | None = None):
+    bal = db.balance(inter.guild_id, membre.id)
+    if bal <= 0:
+        await inter.response.send_message(f"La guilde ne doit rien à {membre.mention}.", ephemeral=True)
+        return
+    montant = min(montant or bal, bal)
+    new = db.add(inter.guild_id, membre.id, -montant,
+                 f"versé en jeu (par {inter.user.display_name})")
+    await inter.response.send_message(
+        f"💸 {membre.mention} a reçu {m(montant)} en jeu. Reste dû : {m(new)}")
+
+
+@gestion.command(name="definir",description="Mettre le solde d'un membre à une valeur précise")
+async def g_definir(inter: discord.Interaction, membre: discord.Member, montant: int):
+    new = db.set_balance(inter.guild_id, membre.id, montant,
+                         f"solde défini (par {inter.user.display_name})")
+    await inter.response.send_message(f"✅ Solde de {membre.mention} : {m(new)}")
+
+
+# =================================================================== raids
+raid = app_commands.Group(name="raid", description="Gérer les raids (officiers)",
+                          guild_only=True, default_permissions=ADMIN)
+
+
+async def check_raid(inter, rid):
+    r = db.get_raid(inter.guild_id, rid)
+    if not r:
+        await inter.response.send_message(f"Le raid #{rid} n'existe pas. Tape `/raid liste`.",
+                                          ephemeral=True)
+    return r
+
+
+@raid.command(name="creer", description="Créer un raid")
+@app_commands.describe(nom="Nom du raid, ex : Donjon du Dragon 05/12")
+async def r_creer(inter: discord.Interaction, nom: str):
+    rid = db.create_raid(inter.guild_id, nom)
+    await inter.response.send_message(
+        f"⚔️ Raid **#{rid} {nom}** créé !\nAjoute les participants avec `/raid vocal {rid}` "
+        f"(tout ton salon vocal) ou `/raid ajouter {rid} @a @b @c`.")
+
+
+@raid.command(name="ajouter", description="Ajouter des participants (mentionne-les)")
+@app_commands.describe(raid_id="Numéro du raid", membres="Mentionne les membres : @a @b @c")
+async def r_ajouter(inter: discord.Interaction, raid_id: int, membres: str):
+    if not await check_raid(inter, raid_id):
+        return
+    ids = {int(x) for x in re.findall(r"<@!?(\d+)>", membres)}
+    if not ids:
+        await inter.response.send_message("Je n'ai trouvé aucune mention (@pseudo).", ephemeral=True)
+        return
+    n = db.add_members(raid_id, ids)
+    await inter.response.send_message(
+        f"✅ {n} participant(s) ajouté(s) au raid #{raid_id} "
+        f"({len(db.members(raid_id))} au total).")
+
+
+@raid.command(name="vocal", description="Ajouter tout le monde de ton salon vocal")
+@app_commands.describe(raid_id="Numéro du raid")
+async def r_vocal(inter: discord.Interaction, raid_id: int):
+    if not await check_raid(inter, raid_id):
+        return
+    voice = getattr(inter.user, "voice", None)
+    if not voice or not voice.channel:
+        await inter.response.send_message("Rejoins d'abord le salon vocal du raid 🎧", ephemeral=True)
+        return
+    ids = [mb.id for mb in voice.channel.members if not mb.bot]
+    n = db.add_members(raid_id, ids)
+    await inter.response.send_message(
+        f"✅ {n} participant(s) de **{voice.channel.name}** ajouté(s) au raid #{raid_id} "
+        f"({len(db.members(raid_id))} au total).")
+
+
+@raid.command(name="retirer", description="Retirer un participant")
+async def r_retirer(inter: discord.Interaction, raid_id: int, membre: discord.Member):
+    if not await check_raid(inter, raid_id):
+        return
+    ok = db.remove_member(raid_id, membre.id)
+    await inter.response.send_message(
+        f"✅ {membre.mention} retiré du raid #{raid_id}." if ok else "Il/elle n'était pas dans ce raid.",
+        allowed_mentions=discord.AllowedMentions.none())
+
+
+@raid.command(name="voir", description="Voir les participants d'un raid")
+async def r_voir(inter: discord.Interaction, raid_id: int):
+    r = await check_raid(inter, raid_id)
+    if not r:
+        return
+    mem = db.members(raid_id)
+    e = discord.Embed(title=f"⚔️ Raid #{r['id']} {r['name']}",
+                      description=" ".join(f"<@{u}>" for u in mem) or "Aucun participant.")
+    e.set_footer(text=f"{len(mem)} participants")
+    await inter.response.send_message(embed=e, allowed_mentions=discord.AllowedMentions.none())
+
+
+@raid.command(name="supprimer", description="Supprimer un raid (l'argent déjà partagé ne bouge pas)")
+@app_commands.describe(raid_id="Numéro du raid", confirmer="Choisis « True » pour confirmer")
+async def r_supprimer(inter: discord.Interaction, raid_id: int, confirmer: bool):
+    r = await check_raid(inter, raid_id)
+    if not r:
+        return
+    if not confirmer:
+        await inter.response.send_message("Rien n'a été supprimé.", ephemeral=True)
+        return
+    res = db.delete_raid(inter.guild_id, raid_id)
+    if res == "enchere_ouverte":
+        await inter.response.send_message(
+            f"Le raid #{raid_id} a une enchère en cours : termine-la ou annule-la d'abord "
+            f"(`/enchere finir` ou `/enchere annuler`).", ephemeral=True)
+        return
+    await inter.response.send_message(
+        f"🗑️ Raid **#{raid_id} {r['name']}** supprimé. Les soldes ne changent pas.")
+
+
+@raid.command(name="liste",description="Les derniers raids")
+async def r_liste(inter: discord.Interaction):
+    rows = db.list_raids(inter.guild_id)
+    txt = "\n".join(f"`#{r['id']}` {r['name']} : {r['n']} participants" for r in rows)
+    await inter.response.send_message(txt or "Aucun raid pour l'instant.", ephemeral=True)
+
+
+# ================================================================ enchères
+enchere = app_commands.Group(name="enchere", description="Gérer les enchères (officiers)",
+                             guild_only=True, default_permissions=ADMIN)
+
+
+@enchere.command(name="lancer", description="Mettre un loot aux enchères")
+@app_commands.describe(raid_id="Le raid où l'objet a été looté (ses membres se partagent l'argent)",
+                       objet="Nom de l'objet", prix_min="Mise de départ",
+                       duree_minutes="Durée de l'enchère", pas="Écart minimum entre deux mises")
+async def e_lancer(inter: discord.Interaction, raid_id: int, objet: str,
+                   prix_min: app_commands.Range[int, 1] = 10,
+                   duree_minutes: app_commands.Range[int, 1, 1440] = 5,
+                   pas: app_commands.Range[int, 1] = 5):
+    if not await check_raid(inter, raid_id):
+        return
+    if not db.members(raid_id):
+        await inter.response.send_message(
+            f"Le raid #{raid_id} n'a aucun participant : ajoute-les d'abord.", ephemeral=True)
+        return
+    aid = db.create_auction(inter.guild_id, raid_id, objet, prix_min, pas, duree_minutes * 60)
+    a = db.get_auction(aid)
+    await inter.response.send_message(embed=auction_embed(a), view=auction_view(aid))
+    msg = await inter.original_response()
+    db.set_message(aid, msg.channel.id, msg.id)
+
+
+@enchere.command(name="finir", description="Terminer une enchère tout de suite")
+async def e_finir(inter: discord.Interaction, enchere_id: int):
+    a = db.get_auction(enchere_id, inter.guild_id)
+    if not a or a["status"] != "open":
+        await inter.response.send_message("Pas d'enchère ouverte avec ce numéro.", ephemeral=True)
+        return
+    await inter.response.send_message(f"⏹️ Enchère #{enchere_id} terminée.", ephemeral=True)
+    await close_auction(enchere_id)
+
+
+@enchere.command(name="annuler", description="Annuler une enchère (personne ne paie)")
+async def e_annuler(inter: discord.Interaction, enchere_id: int):
+    a = db.get_auction(enchere_id, inter.guild_id)
+    async with lock:
+        ok = bool(a) and db.cancel(enchere_id)
+    if not ok:
+        await inter.response.send_message("Pas d'enchère ouverte avec ce numéro.", ephemeral=True)
+        return
+    await refresh_message(db.get_auction(enchere_id))
+    await inter.response.send_message(f"❌ Enchère #{enchere_id} annulée.")
+
+
+@enchere.command(name="reset", description="Effacer l'historique des enchères et repartir au n°1")
+@app_commands.describe(confirmer="Choisis « True » pour confirmer")
+async def e_reset(inter: discord.Interaction, confirmer: bool):
+    if not confirmer:
+        await inter.response.send_message("Rien n'a été effacé.", ephemeral=True)
+        return
+    async with lock:
+        res, n = db.reset_auctions(inter.guild_id)
+    if res == "enchere_ouverte":
+        await inter.response.send_message(
+            "Il reste des enchères en cours : termine-les ou annule-les d'abord (`/encheres`).",
+            ephemeral=True)
+        return
+    await inter.response.send_message(
+        f"🧹 {n} enchère(s) effacée(s). La prochaine sera la **#1**. Les soldes et dettes ne changent pas.")
+
+
+@tree.command(name="encherir",description="Miser sur une enchère")
+@app_commands.guild_only()
+@app_commands.describe(enchere_id="Numéro de l'enchère (#)", montant="Ta mise")
+async def encherir(inter: discord.Interaction, enchere_id: int, montant: app_commands.Range[int, 1]):
+    await do_bid(inter, enchere_id, montant)
+
+
+@tree.command(name="encheres", description="Voir les enchères en cours")
+@app_commands.guild_only()
+async def encheres(inter: discord.Interaction):
+    rows = db.open_auctions(inter.guild_id)
+    if not rows:
+        await inter.response.send_message("Aucune enchère en cours.", ephemeral=True)
+        return
+    lines = []
+    for a in rows:
+        top = db.top_bid(a["id"])
+        best = f"{m(top['amount'])} (<@{top['user_id']}>)" if top else "aucune mise"
+        lines.append(f"`#{a['id']}` **{a['item']}** : {best}, fin <t:{int(a['end_at'])}:R>")
+    await inter.response.send_message(embed=discord.Embed(title="Enchères en cours",
+                                                          description="\n".join(lines)),
+                                      ephemeral=True)
+
+
+# ===================================================== liens joueurs Albion
+async def set_role(guild: discord.Guild, user_id: int, give: bool):
+    """Donne ou retire le rôle membre (si un rôle est réglé). Renvoie un petit avertissement ou ''."""
+    s = db.get_settings(guild.id)
+    if not s or not s["role_id"]:
+        return ""
+    role = guild.get_role(s["role_id"])
+    if not role:
+        return "\n⚠️ Le rôle membre réglé n'existe plus."
+    try:
+        member = guild.get_member(user_id) or await guild.fetch_member(user_id)
+        if give:
+            await member.add_roles(role, reason="lien Albion")
+        else:
+            await member.remove_roles(role, reason="lien Albion retiré")
+    except discord.NotFound:
+        return ""
+    except discord.Forbidden:
+        return (f"\n⚠️ Je n'ai pas pu changer le rôle {role.mention} : mets le rôle du bot "
+                f"**au-dessus** de ce rôle, et donne-lui la permission « Gérer les rôles ».")
+    return ""
+
+
+def need_settings(inter):
+    s = db.get_settings(inter.guild_id)
+    return s if s and s["albion_guild_id"] else None
+
+
+async def do_link(inter: discord.Interaction, target: discord.abc.User, pseudo: str, force=False):
+    """Cherche le personnage dans Albion et le lie au compte Discord."""
+    s = need_settings(inter)
+    if not s:
+        await inter.followup.send("Un officier doit d'abord régler la guilde avec `/joueur config`.",
+                                  ephemeral=True)
+        return
+    try:
+        p = await albion.find_player(s["server"], pseudo.strip())
+    except albion.AlbionError as e:
+        await inter.followup.send(f"⏳ {e}", ephemeral=True)
+        return
+    if not p:
+        await inter.followup.send(
+            f"Je ne trouve pas le personnage **{pseudo}** sur le serveur "
+            f"{albion.SERVER_NAMES[s['server']]}. Vérifie l'orthographe exacte.\n"
+            f"(Un personnage tout neuf peut mettre quelques heures à apparaître.)", ephemeral=True)
+        return
+    if p["GuildId"] != s["albion_guild_id"] and not force:
+        where = f"dans la guilde **{p['GuildName']}**" if p.get("GuildName") else "sans guilde"
+        await inter.followup.send(
+            f"**{p['Name']}** est {where}, pas dans **{s['albion_guild_name']}**.\n"
+            f"Si tu viens d'arriver, l'API d'Albion peut avoir un peu de retard : réessaie plus tard.",
+            ephemeral=True)
+        return
+    res, extra = db.link(inter.guild_id, target.id, p["Id"], p["Name"], inter.user.id)
+    if res == "pris":
+        await inter.followup.send(
+            f"**{p['Name']}** est déjà lié à <@{extra}>. Si c'est un changement de compte Discord, "
+            f"un officier peut utiliser `/joueur transferer`.", ephemeral=True)
+        return
+    warn = await set_role(inter.guild, target.id, True)
+    if res == "change":
+        txt = f"🔁 {target.mention} passe de **{extra}** à **{p['Name']}**. Son solde ne change pas."
+    else:
+        txt = f"🔗 {target.mention} est lié à **{p['Name']}** ({s['albion_guild_name']})."
+    await inter.followup.send(txt + warn)
+
+
+@tree.command(name="link", description="Lier ton compte Discord à ton personnage Albion")
+@app_commands.guild_only()
+@app_commands.describe(pseudo="Ton pseudo exact dans Albion")
+async def link_cmd(inter: discord.Interaction, pseudo: str):
+    await inter.response.defer(thinking=True)
+    await do_link(inter, inter.user, pseudo)
+
+
+@tree.command(name="delink", description="Retirer le lien avec ton personnage Albion")
+@app_commands.guild_only()
+async def delink_cmd(inter: discord.Interaction):
+    old = db.delink(inter.guild_id, inter.user.id, inter.user.id)
+    if not old:
+        await inter.response.send_message("Tu n'es lié à aucun personnage.", ephemeral=True)
+        return
+    warn = await set_role(inter.guild, inter.user.id, False)
+    await inter.response.send_message(
+        f"✂️ Tu n'es plus lié à **{old['player_name']}**. Ton solde est gardé.{warn}", ephemeral=True)
+
+
+@tree.command(name="profil", description="Personnage lié, solde et anciens personnages")
+@app_commands.guild_only()
+@app_commands.describe(membre="Le membre à regarder (toi si vide)")
+async def profil(inter: discord.Interaction, membre: discord.Member | None = None):
+    u = membre or inter.user
+    link = db.get_link(inter.guild_id, u.id)
+    bal = db.balance(inter.guild_id, u.id)
+    e = discord.Embed(title=f"Profil de {u.display_name}", color=0x3498DB)
+    e.add_field(name="Personnage", value=f"**{link['player_name']}**" if link else "non lié")
+    e.add_field(name="Solde", value=f"doit {m(-bal)}" if bal < 0 else m(bal))
+    hist = db.link_history(inter.guild_id, u.id)
+    if hist:
+        e.add_field(name="Historique des personnages", inline=False, value="\n".join(
+            f"<t:{int(h['at'])}:d> {h['action']} : {h['player_name']}" for h in hist))
+    await inter.response.send_message(embed=e, ephemeral=True)
+
+
+joueur = app_commands.Group(name="joueur", description="Liens Discord / Albion (officiers)",
+                            guild_only=True, default_permissions=ADMIN)
+
+
+@joueur.command(name="config", description="Régler la guilde Albion (à faire une fois)")
+@app_commands.describe(serveur="Serveur Albion", guilde="Nom exact de la guilde dans Albion",
+                       role="Rôle Discord à donner aux membres liés (optionnel)")
+@app_commands.choices(serveur=[app_commands.Choice(name=v, value=k)
+                               for k, v in albion.SERVER_NAMES.items()])
+async def j_config(inter: discord.Interaction, serveur: app_commands.Choice[str], guilde: str,
+                   role: discord.Role | None = None):
+    await inter.response.defer(thinking=True, ephemeral=True)
+    try:
+        g = await albion.find_guild(serveur.value, guilde.strip())
+    except albion.AlbionError as e:
+        await inter.followup.send(f"⏳ {e}", ephemeral=True)
+        return
+    if not g:
+        await inter.followup.send(f"Je ne trouve pas la guilde **{guilde}** sur le serveur "
+                                  f"{serveur.name}. Vérifie le nom exact.", ephemeral=True)
+        return
+    db.set_settings(inter.guild_id, serveur.value, g["Id"], g["Name"], role.id if role else None)
+    txt = f"✅ Guilde réglée : **{g['Name']}** ({serveur.name})."
+    if role:
+        txt += f"\nLes membres liés recevront le rôle {role.mention}."
+    txt += "\nLes joueurs peuvent maintenant taper `/link <pseudo>`."
+    await inter.followup.send(txt, ephemeral=True)
+
+
+@joueur.command(name="link", description="Lier un membre à un personnage (même hors guilde)")
+@app_commands.describe(membre="Le membre Discord", pseudo="Son pseudo exact dans Albion")
+async def j_link(inter: discord.Interaction, membre: discord.Member, pseudo: str):
+    await inter.response.defer(thinking=True)
+    await do_link(inter, membre, pseudo, force=True)
+
+
+@joueur.command(name="delink", description="Retirer le lien d'un membre")
+async def j_delink(inter: discord.Interaction, membre: discord.Member):
+    old = db.delink(inter.guild_id, membre.id, inter.user.id, "délié par un officier")
+    if not old:
+        await inter.response.send_message(f"{membre.mention} n'est lié à aucun personnage.",
+                                          ephemeral=True)
+        return
+    warn = await set_role(inter.guild, membre.id, False)
+    await inter.response.send_message(
+        f"✂️ {membre.mention} n'est plus lié à **{old['player_name']}**. Son solde est gardé.{warn}")
+
+
+@joueur.command(name="transferer",
+                description="Un joueur a changé de compte Discord : déplacer solde, raids et lien")
+@app_commands.describe(ancien="L'ancien compte Discord", nouveau="Le nouveau compte Discord")
+async def j_transferer(inter: discord.Interaction, ancien: discord.User, nouveau: discord.Member):
+    if ancien.id == nouveau.id or nouveau.bot:
+        await inter.response.send_message("Choisis deux comptes différents.", ephemeral=True)
+        return
+    async with lock:
+        r = db.transfer_account(inter.guild_id, ancien.id, nouveau.id, inter.user.id)
+    warn = ""
+    if r["character"]:
+        warn = await set_role(inter.guild, nouveau.id, True)
+    txt = (f"🔀 Transfert de {ancien.mention} vers {nouveau.mention} :\n"
+           f"• solde déplacé : {m(r['balance'])}\n• raids : {r['raids']}\n")
+    txt += (f"• personnage : **{r['character']}**" if r["character"]
+            else "• personnage : aucun déplacé (l'ancien n'en avait pas, ou le nouveau en a déjà un)")
+    await inter.response.send_message(txt + warn)
+
+
+@joueur.command(name="liste", description="Tous les membres liés")
+async def j_liste(inter: discord.Interaction):
+    rows = db.all_links(inter.guild_id)
+    if not rows:
+        await inter.response.send_message("Personne n'est lié pour l'instant.", ephemeral=True)
+        return
+    lines = [f"**{r['player_name']}** : <@{r['user_id']}>" for r in rows]
+    chunks, cur = [], ""
+    for line in lines:  # un message Discord est limité en taille
+        if len(cur) + len(line) > 3800:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    chunks.append(cur)
+    await inter.response.send_message(
+        embed=discord.Embed(title=f"🔗 {len(rows)} membres liés", description=chunks[0]),
+        ephemeral=True)
+    for c in chunks[1:]:
+        await inter.followup.send(embed=discord.Embed(description=c), ephemeral=True)
+
+
+@joueur.command(name="supprimer", description="Effacer un joueur du bot (lien, solde, raids)")
+@app_commands.describe(membre="Le joueur (marche aussi s'il a quitté le Discord : colle son ID)",
+                       confirmer="Choisis « True » pour confirmer")
+async def j_supprimer(inter: discord.Interaction, membre: discord.User, confirmer: bool):
+    g = inter.guild_id
+    link = db.get_link(g, membre.id)
+    bal = db.balance(g, membre.id)
+    if not confirmer:
+        await inter.response.send_message("Rien n'a été effacé.", ephemeral=True)
+        return
+    await inter.response.defer(thinking=True)
+    async with lock:
+        r = db.remove_player(g, membre.id)
+    warn = await set_role(inter.guild, membre.id, False) if link else ""
+    for aid in r["auctions"]:  # ses mises en cours disparaissent : on met les enchères à jour
+        await refresh_message(db.get_auction(aid))
+    txt = f"🗑️ {membre.mention} a été effacé du bot."
+    if r["character"]:
+        txt += f"\n• personnage délié : **{r['character']}**"
+    if bal < 0:
+        txt += f"\n• ⚠️ il devait {m(-bal)} à la guilde (dette effacée)"
+    elif bal > 0:
+        txt += f"\n• ⚠️ la guilde lui devait {m(bal)} (effacé)"
+    if r["raids"]:
+        txt += f"\n• retiré de {r['raids']} raid(s)"
+    if r["auctions"]:
+        txt += f"\n• ses mises sur {len(r['auctions'])} enchère(s) en cours ont été retirées"
+    await inter.followup.send(txt + warn, allowed_mentions=discord.AllowedMentions.none())
+
+
+for grp in (gestion, raid, enchere, joueur):
+    tree.add_command(grp)
+
+
+# ================================================================ démarrage
+@client.event
+async def setup_hook():
+    client.add_dynamic_items(BidButton)
+    if GUILD_ID:
+        guild = discord.Object(id=int(GUILD_ID))
+        tree.copy_global_to(guild=guild)
+        await tree.sync(guild=guild)  # instantané sur ton serveur
+    else:
+        await tree.sync()  # partout (peut prendre jusqu'à 1 h la première fois)
+    auction_clock.start()
+
+
+@client.event
+async def on_ready():
+    print(f"✅ Connecté en tant que {client.user}. Le bot est prêt !")
+
+
+@tree.error
+async def on_error(inter: discord.Interaction, error: app_commands.AppCommandError):
+    msg = "Oups, une erreur est arrivée."
+    if isinstance(error, app_commands.MissingPermissions):
+        msg = "Cette commande est réservée aux officiers."
+    print("Erreur :", repr(error))
+    if inter.response.is_done():
+        await inter.followup.send(msg, ephemeral=True)
+    else:
+        await inter.response.send_message(msg, ephemeral=True)
+
+
+if __name__ == "__main__":
+    if not TOKEN or TOKEN == "colle_ton_token_ici":
+        raise SystemExit("Il manque le token du bot dans le fichier .env (voir LISEZMOI.md).")
+    client.run(TOKEN)

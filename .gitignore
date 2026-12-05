@@ -1,0 +1,11 @@
+# Secrets : le token du bot ne doit JAMAIS aller sur GitHub
+.env
+
+# Données de la guilde (soldes, raids...) : elles restent sur l'ordinateur qui fait tourner le bot
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+__pycache__/
+*.pyc

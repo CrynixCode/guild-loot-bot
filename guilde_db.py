@@ -1,0 +1,390 @@
+"""Tout ce que le bot retient : soldes, raids, enchères.
+
+Les données sont rangées dans un petit fichier (guilde.db) à côté du bot.
+Ce fichier ne parle pas à Discord : il fait juste les calculs, comme ça on peut le tester tout seul.
+"""
+import sqlite3
+import time
+
+BANQUE = 0  # numéro spécial : la banque de la guilde (reçoit les restes des partages)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS balances(
+    guild_id INTEGER, user_id INTEGER, amount INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(guild_id, user_id));
+CREATE TABLE IF NOT EXISTS transactions(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER,
+    delta INTEGER, reason TEXT, at REAL);
+CREATE TABLE IF NOT EXISTS raids(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, name TEXT,
+    created_at REAL, closed INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS raid_members(
+    raid_id INTEGER, user_id INTEGER, PRIMARY KEY(raid_id, user_id));
+CREATE TABLE IF NOT EXISTS auctions(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, raid_id INTEGER, item TEXT,
+    min_bid INTEGER, step INTEGER, end_at REAL, status TEXT DEFAULT 'open',
+    channel_id INTEGER, message_id INTEGER, winner_id INTEGER, price INTEGER);
+CREATE TABLE IF NOT EXISTS bids(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, auction_id INTEGER, user_id INTEGER,
+    amount INTEGER, at REAL);
+CREATE TABLE IF NOT EXISTS settings(
+    guild_id INTEGER PRIMARY KEY, server TEXT, albion_guild_id TEXT,
+    albion_guild_name TEXT, role_id INTEGER);
+CREATE TABLE IF NOT EXISTS links(
+    guild_id INTEGER, user_id INTEGER, player_id TEXT, player_name TEXT, linked_at REAL,
+    PRIMARY KEY(guild_id, user_id), UNIQUE(guild_id, player_id));
+CREATE TABLE IF NOT EXISTS link_history(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER,
+    player_id TEXT, player_name TEXT, action TEXT, by_user INTEGER, at REAL);
+"""
+
+
+class GuildDB:
+    def __init__(self, path="guilde.db"):
+        self.c = sqlite3.connect(path)
+        self.c.row_factory = sqlite3.Row
+        self.c.executescript(SCHEMA)
+
+    # ---------------------------------------------------------------- soldes
+    def balance(self, g, u):
+        row = self.c.execute(
+            "SELECT amount FROM balances WHERE guild_id=? AND user_id=?", (g, u)).fetchone()
+        return row["amount"] if row else 0
+
+    def _add(self, g, u, delta, reason):
+        """Ajoute (ou retire si négatif) des pièces. À appeler dans un bloc 'with self.c'."""
+        self.c.execute(
+            "INSERT INTO balances(guild_id, user_id, amount) VALUES(?,?,?) "
+            "ON CONFLICT(guild_id, user_id) DO UPDATE SET amount = amount + excluded.amount",
+            (g, u, delta))
+        self.c.execute(
+            "INSERT INTO transactions(guild_id, user_id, delta, reason, at) VALUES(?,?,?,?,?)",
+            (g, u, delta, reason, time.time()))
+
+    def add(self, g, u, delta, reason):
+        with self.c:
+            self._add(g, u, delta, reason)
+        return self.balance(g, u)
+
+    def set_balance(self, g, u, amount, reason="solde défini"):
+        return self.add(g, u, amount - self.balance(g, u), reason)
+
+    def leaderboard(self, g, limit=15):
+        return self.c.execute(
+            "SELECT user_id, amount FROM balances WHERE guild_id=? AND user_id<>? "
+            "ORDER BY amount DESC LIMIT ?", (g, BANQUE, limit)).fetchall()
+
+    def debts(self, g):
+        """Les membres qui doivent de l'argent à la guilde (solde négatif)."""
+        return self.c.execute(
+            "SELECT user_id, amount FROM balances WHERE guild_id=? AND amount<0 AND user_id<>? "
+            "ORDER BY amount ASC", (g, BANQUE)).fetchall()
+
+    def history(self, g, u, limit=10):
+        return self.c.execute(
+            "SELECT delta, reason, at FROM transactions WHERE guild_id=? AND user_id=? "
+            "ORDER BY id DESC LIMIT ?", (g, u, limit)).fetchall()
+
+    # ------------------------------------------------------- réglages Albion
+    def get_settings(self, g):
+        return self.c.execute("SELECT * FROM settings WHERE guild_id=?", (g,)).fetchone()
+
+    def set_settings(self, g, server, albion_guild_id, albion_guild_name, role_id):
+        with self.c:
+            self.c.execute(
+                "INSERT OR REPLACE INTO settings(guild_id, server, albion_guild_id, "
+                "albion_guild_name, role_id) VALUES(?,?,?,?,?)",
+                (g, server, albion_guild_id, albion_guild_name, role_id))
+
+    # ------------------------------------------- liens Discord <-> personnage
+    def _log_link(self, g, u, pid, name, action, by):
+        self.c.execute(
+            "INSERT INTO link_history(guild_id, user_id, player_id, player_name, action, by_user, at) "
+            "VALUES(?,?,?,?,?,?,?)", (g, u, pid, name, action, by, time.time()))
+
+    def get_link(self, g, u):
+        return self.c.execute(
+            "SELECT * FROM links WHERE guild_id=? AND user_id=?", (g, u)).fetchone()
+
+    def link_of_player(self, g, pid):
+        return self.c.execute(
+            "SELECT * FROM links WHERE guild_id=? AND player_id=?", (g, pid)).fetchone()
+
+    def all_links(self, g):
+        return self.c.execute(
+            "SELECT * FROM links WHERE guild_id=? ORDER BY player_name COLLATE NOCASE",
+            (g,)).fetchall()
+
+    def link(self, g, u, pid, name, by):
+        """Lie un compte Discord à un personnage. Un compte = un personnage à la fois.
+        Renvoie ('pris', autre_user) si le personnage est déjà lié à quelqu'un d'autre,
+        ('change', ancien_nom) si le joueur a changé de personnage, ou ('ok', None)."""
+        other = self.link_of_player(g, pid)
+        if other and other["user_id"] != u:
+            return "pris", other["user_id"]
+        old = self.get_link(g, u)
+        with self.c:
+            self.c.execute("DELETE FROM links WHERE guild_id=? AND user_id=?", (g, u))
+            self.c.execute(
+                "INSERT INTO links(guild_id, user_id, player_id, player_name, linked_at) "
+                "VALUES(?,?,?,?,?)", (g, u, pid, name, time.time()))
+            if old and old["player_id"] != pid:
+                self._log_link(g, u, old["player_id"], old["player_name"], "remplacé", by)
+            self._log_link(g, u, pid, name, "lié", by)
+        if old and old["player_id"] != pid:
+            return "change", old["player_name"]
+        return "ok", None
+
+    def delink(self, g, u, by, reason="délié"):
+        old = self.get_link(g, u)
+        if not old:
+            return None
+        with self.c:
+            self.c.execute("DELETE FROM links WHERE guild_id=? AND user_id=?", (g, u))
+            self._log_link(g, u, old["player_id"], old["player_name"], reason, by)
+        return old
+
+    def rename_player(self, g, pid, new_name):
+        """Albion permet de changer de pseudo : l'identifiant reste le même."""
+        with self.c:
+            self.c.execute("UPDATE links SET player_name=? WHERE guild_id=? AND player_id=?",
+                           (new_name, g, pid))
+
+    def link_history(self, g, u, limit=10):
+        return self.c.execute(
+            "SELECT * FROM link_history WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT ?",
+            (g, u, limit)).fetchall()
+
+    def remove_player(self, g, u):
+        """Efface un joueur du bot : lien, solde, historique, raids et mises en cours.
+        Les enchères déjà terminées gardent leur gagnant (c'est l'historique de la guilde)."""
+        link = self.get_link(g, u)
+        bal = self.balance(g, u)
+        open_ids = [a["id"] for a in self.open_auctions(g)]
+        with self.c:
+            raids = self.c.execute(
+                "DELETE FROM raid_members WHERE user_id=? "
+                "AND raid_id IN (SELECT id FROM raids WHERE guild_id=?)", (u, g)).rowcount
+            bids_auctions = [r[0] for r in self.c.execute(
+                f"SELECT DISTINCT auction_id FROM bids WHERE user_id=? AND auction_id IN "
+                f"({','.join('?' * len(open_ids)) or 'NULL'})", (u, *open_ids))]
+            self.c.execute(
+                f"DELETE FROM bids WHERE user_id=? AND auction_id IN "
+                f"({','.join('?' * len(open_ids)) or 'NULL'})", (u, *open_ids))
+            self.c.execute("DELETE FROM links WHERE guild_id=? AND user_id=?", (g, u))
+            self.c.execute("DELETE FROM link_history WHERE guild_id=? AND user_id=?", (g, u))
+            self.c.execute("DELETE FROM balances WHERE guild_id=? AND user_id=?", (g, u))
+            self.c.execute("DELETE FROM transactions WHERE guild_id=? AND user_id=?", (g, u))
+        return {"character": link["player_name"] if link else None, "balance": bal,
+                "raids": raids, "auctions": bids_auctions}
+
+    def transfer_account(self, g, old, new, by):
+        """Un joueur a changé de compte Discord : on déplace solde, raids, mises et lien."""
+        moved = self.balance(g, old)
+        old_link = self.get_link(g, old)
+        new_link = self.get_link(g, new)
+        with self.c:
+            if moved:
+                self._add(g, old, -moved, f"transféré vers le compte {new}")
+                self._add(g, new, moved, f"transféré depuis le compte {old}")
+            self.c.execute(
+                "INSERT OR IGNORE INTO raid_members(raid_id, user_id) "
+                "SELECT raid_id, ? FROM raid_members WHERE user_id=? "
+                "AND raid_id IN (SELECT id FROM raids WHERE guild_id=?)", (new, old, g))
+            raids = self.c.execute(
+                "DELETE FROM raid_members WHERE user_id=? "
+                "AND raid_id IN (SELECT id FROM raids WHERE guild_id=?)", (old, g)).rowcount
+            self.c.execute(
+                "UPDATE bids SET user_id=? WHERE user_id=? AND auction_id IN "
+                "(SELECT id FROM auctions WHERE guild_id=? AND status='open')", (new, old, g))
+            if old_link:
+                self.c.execute("DELETE FROM links WHERE guild_id=? AND user_id=?", (g, old))
+                self._log_link(g, old, old_link["player_id"], old_link["player_name"],
+                               f"transféré vers {new}", by)
+                if not new_link:
+                    self.c.execute(
+                        "INSERT INTO links(guild_id, user_id, player_id, player_name, linked_at) "
+                        "VALUES(?,?,?,?,?)",
+                        (g, new, old_link["player_id"], old_link["player_name"], time.time()))
+                    self._log_link(g, new, old_link["player_id"], old_link["player_name"],
+                                   f"transféré depuis {old}", by)
+        return {"balance": moved, "raids": raids,
+                "character": old_link["player_name"] if old_link and not new_link else None}
+
+    # ----------------------------------------------------------------- raids
+    def create_raid(self, g, name):
+        with self.c:
+            cur = self.c.execute(
+                "INSERT INTO raids(guild_id, name, created_at) VALUES(?,?,?)", (g, name, time.time()))
+        return cur.lastrowid
+
+    def get_raid(self, g, rid):
+        return self.c.execute(
+            "SELECT * FROM raids WHERE guild_id=? AND id=?", (g, rid)).fetchone()
+
+    def list_raids(self, g, limit=10):
+        return self.c.execute(
+            "SELECT r.*, (SELECT COUNT(*) FROM raid_members m WHERE m.raid_id=r.id) AS n "
+            "FROM raids r WHERE guild_id=? ORDER BY id DESC LIMIT ?", (g, limit)).fetchall()
+
+    def add_members(self, rid, user_ids):
+        before = len(self.members(rid))
+        with self.c:
+            self.c.executemany(
+                "INSERT OR IGNORE INTO raid_members(raid_id, user_id) VALUES(?,?)",
+                [(rid, u) for u in user_ids])
+        return len(self.members(rid)) - before
+
+    def remove_member(self, rid, u):
+        with self.c:
+            cur = self.c.execute(
+                "DELETE FROM raid_members WHERE raid_id=? AND user_id=?", (rid, u))
+        return cur.rowcount > 0
+
+    def members(self, rid):
+        return [r["user_id"] for r in self.c.execute(
+            "SELECT user_id FROM raid_members WHERE raid_id=? ORDER BY user_id", (rid,))]
+
+    def delete_raid(self, g, rid):
+        """Supprime un raid et sa liste de participants.
+        Refusé s'il a une enchère en cours. L'argent déjà partagé ne bouge pas."""
+        if not self.get_raid(g, rid):
+            return "absent"
+        if self.c.execute("SELECT 1 FROM auctions WHERE raid_id=? AND status='open'",
+                          (rid,)).fetchone():
+            return "enchere_ouverte"
+        with self.c:
+            self.c.execute("DELETE FROM raid_members WHERE raid_id=?", (rid,))
+            self.c.execute("DELETE FROM raids WHERE id=? AND guild_id=?", (rid, g))
+        return "ok"
+
+    def close_raid(self, rid):
+        with self.c:
+            self.c.execute("UPDATE raids SET closed=1 WHERE id=?", (rid,))
+
+    # -------------------------------------------------------------- enchères
+    def create_auction(self, g, rid, item, min_bid, step, duration_s):
+        with self.c:
+            cur = self.c.execute(
+                "INSERT INTO auctions(guild_id, raid_id, item, min_bid, step, end_at) "
+                "VALUES(?,?,?,?,?,?)", (g, rid, item, min_bid, step, time.time() + duration_s))
+        return cur.lastrowid
+
+    def set_message(self, aid, channel_id, message_id):
+        with self.c:
+            self.c.execute("UPDATE auctions SET channel_id=?, message_id=? WHERE id=?",
+                           (channel_id, message_id, aid))
+
+    def get_auction(self, aid, g=None):
+        if g is None:
+            return self.c.execute("SELECT * FROM auctions WHERE id=?", (aid,)).fetchone()
+        return self.c.execute(
+            "SELECT * FROM auctions WHERE id=? AND guild_id=?", (aid, g)).fetchone()
+
+    def open_auctions(self, g):
+        return self.c.execute(
+            "SELECT * FROM auctions WHERE guild_id=? AND status='open' ORDER BY end_at",
+            (g,)).fetchall()
+
+    def top_bid(self, aid):
+        return self.c.execute(
+            "SELECT user_id, amount FROM bids WHERE auction_id=? ORDER BY amount DESC, id ASC LIMIT 1",
+            (aid,)).fetchone()
+
+    def next_min(self, a):
+        top = self.top_bid(a["id"])
+        return top["amount"] + a["step"] if top else a["min_bid"]
+
+    def reserved(self, g, u, exclude_aid=None):
+        """Pièces 'bloquées' : ce que le membre a promis là où il est en tête."""
+        total = 0
+        for a in self.open_auctions(g):
+            if a["id"] == exclude_aid:
+                continue
+            top = self.top_bid(a["id"])
+            if top and top["user_id"] == u:
+                total += top["amount"]
+        return total
+
+    def available(self, g, u, exclude_aid=None):
+        return self.balance(g, u) - self.reserved(g, u, exclude_aid)
+
+    def place_bid(self, g, aid, u, amount, now=None, anti_snipe=30):
+        """Renvoie (ok, message). Prolonge l'enchère si quelqu'un mise dans les dernières secondes."""
+        now = now or time.time()
+        a = self.get_auction(aid, g)
+        if not a:
+            return False, f"L'enchère #{aid} n'existe pas."
+        if a["status"] != "open" or now >= a["end_at"]:
+            return False, f"L'enchère #{aid} est terminée."
+        need = self.next_min(a)
+        if amount < need:
+            return False, f"Il faut miser au moins **{need}**."
+        # Pas besoin d'avoir le solde : le gagnant paie avec son argent en jeu.
+        # S'il a déjà un solde positif (des parts de raid), il est utilisé en premier.
+        with self.c:
+            self.c.execute("INSERT INTO bids(auction_id, user_id, amount, at) VALUES(?,?,?,?)",
+                           (aid, u, amount, now))
+            if a["end_at"] - now < anti_snipe:
+                self.c.execute("UPDATE auctions SET end_at=? WHERE id=?", (now + anti_snipe, aid))
+        return True, f"Enchère de **{amount}** acceptée sur **{a['item']}** !"
+
+    def due_auctions(self, now=None):
+        now = now or time.time()
+        return [r["id"] for r in self.c.execute(
+            "SELECT id FROM auctions WHERE status='open' AND end_at<=?", (now,))]
+
+    def finish(self, aid):
+        """Termine l'enchère : le gagnant paie, l'argent est partagé entre les membres du raid."""
+        a = self.get_auction(aid)
+        if not a or a["status"] != "open":
+            return None
+        g = a["guild_id"]
+        top = self.top_bid(aid)
+        if not top:
+            with self.c:
+                self.c.execute("UPDATE auctions SET status='unsold' WHERE id=?", (aid,))
+            return {"status": "unsold", "item": a["item"]}
+
+        winner, price = top["user_id"], top["amount"]
+        before = self.balance(g, winner)
+        members = self.members(a["raid_id"])
+        share = price // len(members) if members else 0
+        rest = price - share * len(members)
+        label = f"enchère #{aid} : {a['item']}"
+        with self.c:
+            self._add(g, winner, -price, f"achat {label}")
+            for m in members:
+                self._add(g, m, share, f"part {label}")
+            if rest:
+                self._add(g, BANQUE, rest, f"reste {label}")
+            self.c.execute("UPDATE auctions SET status='done', winner_id=?, price=? WHERE id=?",
+                           (winner, price, aid))
+        # ce que le gagnant doit payer en jeu = de combien sa dette a augmenté
+        # (son solde positif et sa propre part du raid sont utilisés d'abord)
+        after = self.balance(g, winner)
+        to_pay = max(0, -after) - max(0, -before)
+        return {"status": "done", "item": a["item"], "winner": winner, "price": price,
+                "members": members, "share": share, "rest": rest, "to_pay": to_pay,
+                "balance_after": after}
+
+    def reset_auctions(self, g):
+        """Efface toutes les enchères terminées du serveur et repart au numéro 1.
+        Refusé s'il reste une enchère en cours. Les soldes ne bougent pas."""
+        if self.open_auctions(g):
+            return "enchere_ouverte", 0
+        n = self.c.execute("SELECT COUNT(*) FROM auctions WHERE guild_id=?", (g,)).fetchone()[0]
+        with self.c:
+            self.c.execute("DELETE FROM bids WHERE auction_id IN "
+                           "(SELECT id FROM auctions WHERE guild_id=?)", (g,))
+            self.c.execute("DELETE FROM auctions WHERE guild_id=?", (g,))
+            # le compteur ne repart à 1 que si plus aucune enchère n'existe (tous serveurs)
+            if not self.c.execute("SELECT 1 FROM auctions LIMIT 1").fetchone():
+                self.c.execute("DELETE FROM sqlite_sequence WHERE name IN ('auctions','bids')")
+        return "ok", n
+
+    def cancel(self, aid):
+        with self.c:
+            cur = self.c.execute(
+                "UPDATE auctions SET status='cancelled' WHERE id=? AND status='open'", (aid,))
+        return cur.rowcount > 0
