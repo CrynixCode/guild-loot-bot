@@ -729,7 +729,8 @@ async def do_link(inter: discord.Interaction, target: discord.abc.User, pseudo: 
             f"{albion.SERVER_NAMES[s['server']]}. Vérifie l'orthographe exacte.\n"
             f"(Un personnage tout neuf peut mettre quelques heures à apparaître.)", ephemeral=True)
         return
-    if p["GuildId"] != s["albion_guild_id"] and not force:
+    if (p["GuildId"] != s["albion_guild_id"] and not force
+            and not await albion.confirm_in_guild(s["server"], p, s["albion_guild_id"])):
         where = f"dans la guilde **{p['GuildName']}**" if p.get("GuildName") else "sans guilde"
         await inter.followup.send(
             f"**{p['Name']}** est {where}, pas dans **{s['albion_guild_name']}**.\n"

@@ -68,3 +68,33 @@ async def battle_players(server, battle_id):
     if data is None:
         return None
     return data.get("players") or {}
+
+
+async def confirm_in_guild(server, player, guild_id):
+    """Deuxième avis quand la recherche dit « pas dans la guilde ».
+
+    L'API d'Albion n'est pas toujours à jour partout : la recherche, la fiche du joueur et la liste
+    des membres de la guilde peuvent dire des choses différentes. On demande aux trois (et on refait
+    la recherche une fois) : si l'une d'elles dit que le joueur est dans la guilde, c'est bon.
+    """
+    pid, name = player["Id"], player["Name"]
+    try:
+        members = await guild_members(server, guild_id)
+        if pid in members:
+            return True
+    except AlbionError:
+        pass
+    try:
+        detail = await _get(server, f"/api/gameinfo/players/{pid}")
+        if detail and detail.get("GuildId") == guild_id:
+            return True
+    except AlbionError:
+        pass
+    await asyncio.sleep(2)
+    try:
+        again = await find_player(server, name)
+        if again and again.get("GuildId") == guild_id:
+            return True
+    except AlbionError:
+        pass
+    return False
