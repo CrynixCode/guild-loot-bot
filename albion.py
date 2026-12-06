@@ -59,3 +59,12 @@ async def guild_members(server, guild_id):
     if data is None:
         raise AlbionError("Guilde introuvable sur l'API d'Albion.")
     return {p["Id"]: p["Name"] for p in data}
+
+
+async def battle_players(server, battle_id):
+    """Les joueurs d'un combat du killboard : {id: {"name", "guildId", ...}}.
+    Renvoie None si le combat n'existe pas (ou plus) sur l'API."""
+    data = await _get(server, f"/api/gameinfo/battles/{battle_id}")
+    if data is None:
+        return None
+    return data.get("players") or {}

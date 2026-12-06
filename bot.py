@@ -339,6 +339,93 @@ async def r_vocal(inter: discord.Interaction, raid_id: int):
         f"({len(db.members(raid_id))} au total).")
 
 
+def battle_ids_from(lien):
+    """Trouve les numéros de combat dans un lien albionbb / killboard (ou une liste de numéros)."""
+    m_ids = re.search(r"ids=([\d,\s%C]+)", lien)
+    if m_ids:
+        text = m_ids.group(1).replace("%2C", ",").replace("%2c", ",")
+    else:
+        m_one = re.search(r"battles?/(\d+)", lien)
+        text = m_one.group(1) if m_one else lien
+    ids = []
+    for x in re.findall(r"\d{6,}", text):
+        if x not in ids:
+            ids.append(x)
+    return ids
+
+
+def short_list(names, limit=1500):
+    text = ", ".join(names)
+    return text if len(text) <= limit else text[:limit].rsplit(", ", 1)[0] + ", …"
+
+
+@raid.command(name="killboard", description="Ajouter les joueurs de la guilde présents sur un killboard")
+@app_commands.describe(raid_id="Numéro du raid",
+                       lien="Lien albionbb (ex : https://europe.albionbb.com/battles/multi?ids=1,2,3)")
+async def r_killboard(inter: discord.Interaction, raid_id: int, lien: str):
+    if not await check_raid(inter, raid_id):
+        return
+    s = need_settings(inter)
+    if not s:
+        await inter.response.send_message(
+            "Dis-moi d'abord quelle est ta guilde : `/joueur config`.", ephemeral=True)
+        return
+    ids = battle_ids_from(lien)
+    if not ids:
+        await inter.response.send_message(
+            "Je n'ai trouvé aucun numéro de combat dans ce lien.", ephemeral=True)
+        return
+    if len(ids) > 50:
+        await inter.response.send_message("Maximum 50 combats à la fois.", ephemeral=True)
+        return
+    await inter.response.defer(thinking=True)
+
+    found, missing = {}, []          # joueurs de la guilde vus : {id: nom}
+    for bid in ids:
+        try:
+            players = await albion.battle_players(s["server"], bid)
+        except albion.AlbionError as e:
+            await inter.followup.send(f"⚠️ {e}")
+            return
+        if players is None:
+            missing.append(bid)
+            continue
+        for pid, p in players.items():
+            if p.get("guildId") == s["albion_guild_id"]:
+                found[pid] = p.get("name", "?")
+
+    if not found:
+        await inter.followup.send(
+            f"Aucun joueur de **{s['albion_guild_name']}** dans ce(s) combat(s). "
+            f"Vérifie le lien et le serveur (`/joueur config`).")
+        return
+
+    linked, unlinked = set(), []
+    for pid, name in found.items():
+        row = db.link_of_player(inter.guild_id, pid)
+        if row:
+            linked.add(row["user_id"])
+        else:
+            unlinked.append(name)
+    n = db.add_members(raid_id, linked)
+
+    msg = (f"⚔️ {len(ids)} combat(s) lu(s) : **{len(found)}** joueur(s) de "
+           f"**{s['albion_guild_name']}** trouvé(s).\n"
+           f"✅ {n} participant(s) ajouté(s) au raid #{raid_id} "
+           f"({len(db.members(raid_id))} au total).")
+    if len(linked) > n:
+        msg += f"\nℹ️ {len(linked) - n} étai(en)t déjà dans le raid."
+    if unlinked:
+        unlinked.sort(key=str.lower)
+        msg += (f"\n\n❓ **{len(unlinked)} non lié(s)** à un compte Discord (pas ajoutés) :\n"
+                f"{short_list(unlinked)}\n"
+                f"Ils doivent faire `/link`, puis relance la commande "
+                f"(ceux déjà ajoutés ne seront pas comptés deux fois).")
+    if missing:
+        msg += f"\n\n⚠️ Combat(s) introuvable(s) : {', '.join(missing)}"
+    await inter.followup.send(msg)
+
+
 @raid.command(name="retirer", description="Retirer un participant")
 async def r_retirer(inter: discord.Interaction, raid_id: int, membre: discord.Member):
     if not await check_raid(inter, raid_id):
