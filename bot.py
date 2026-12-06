@@ -423,7 +423,18 @@ async def r_killboard(inter: discord.Interaction, raid_id: int, lien: str):
                 f"(ceux déjà ajoutés ne seront pas comptés deux fois).")
     if missing:
         msg += f"\n\n⚠️ Combat(s) introuvable(s) : {', '.join(missing)}"
-    await inter.followup.send(msg)
+    await inter.followup.send(msg, allowed_mentions=discord.AllowedMentions.none())
+
+    # Un message qui tague tous les joueurs liés présents sur le killboard.
+    if linked:
+        tags = [f"<@{u}>" for u in sorted(linked)]
+        chunk = f"📢 Présents sur le killboard (raid #{raid_id}) :"
+        for t in tags:
+            if len(chunk) + len(t) + 1 > 1900:
+                await inter.followup.send(chunk, allowed_mentions=discord.AllowedMentions(users=True))
+                chunk = ""
+            chunk += " " + t
+        await inter.followup.send(chunk.strip(), allowed_mentions=discord.AllowedMentions(users=True))
 
 
 @raid.command(name="retirer", description="Retirer un participant")

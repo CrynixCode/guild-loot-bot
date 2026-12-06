@@ -46,7 +46,7 @@ Sécurités incluses :
 | `/gestion definir @membre <montant>` | fixer un solde |
 | `/raid creer <nom>` | créer un raid (donne son numéro) |
 | `/raid vocal <n°>` | ajouter **tout ton salon vocal** au raid |
-| `/raid killboard <n°> <lien>` | ajouter **les joueurs de ta guilde présents sur un killboard** (lien albionbb, un ou plusieurs combats). Seuls les joueurs liés avec `/link` sont ajoutés ; le bot liste les autres |
+| `/raid killboard <n°> <lien>` | ajouter **les joueurs de ta guilde présents sur un killboard** (lien albionbb, un ou plusieurs combats). Seuls les joueurs liés avec `/link` sont ajoutés, et le bot **les tague** dans un message ; il liste les autres |
 | `/raid ajouter <n°> @a @b @c` | ajouter des participants à la main |
 | `/raid retirer <n°> @membre` | enlever quelqu'un |
 | `/raid voir <n°>` / `/raid liste` | voir les participants / les raids |
