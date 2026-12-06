@@ -7,12 +7,11 @@
 3. Tout le monde peut miser, **même avec 0 dans le bot** (boutons sous l'enchère, ou `/encherir`).
 4. À la fin, le prix est **partagé à parts égales** entre tous les participants du raid.
    S'il reste quelques pièces (division pas ronde), elles vont à la **banque de guilde**.
-5. Le gagnant **paie en jeu** à un officier. Si la guilde lui devait déjà de l'argent (ses parts de raids),
-   c'est utilisé d'abord : il ne paie que le reste. L'officier tape ensuite `/gestion paiement @membre`.
+5. Le gagnant **paie en jeu** directement à un officier. Les enchères ne touchent **pas** à sa balance :
+   il n'y a pas de dettes dans le bot.
 
-Le solde dans le bot veut dire :
-- **positif** : la guilde doit cet argent au membre (ses parts de raid). Quand un officier le lui verse en jeu : `/gestion payer @membre`.
-- **négatif** : le membre doit cet argent à la guilde (enchère gagnée pas encore payée). Liste : `/dettes`.
+La balance dans le bot = ce que la guilde doit au membre (ses parts de raid).
+Quand un officier la lui verse en jeu : `/gestion payer @membre`.
 
 Sécurités incluses :
 - Une mise dans les 30 dernières secondes **prolonge** l'enchère de 30 s (pas de « snipe »).
@@ -29,7 +28,6 @@ Sécurités incluses :
 | `/classement` | les plus riches + la banque de guilde |
 | `/historique [membre]` | les derniers gains et dépenses |
 | `/encheres` | les enchères en cours |
-| `/dettes` | qui doit encore payer ses enchères en jeu |
 | `/encherir <n°> <montant>` | miser (on peut aussi cliquer sur les boutons) |
 | `/link <pseudo>` | lier ton compte Discord à ton personnage Albion (il doit être dans la guilde) |
 | `/delink` | retirer ton lien |
@@ -39,7 +37,6 @@ Sécurités incluses :
 
 | commande | ce qu'elle fait |
 |---|---|
-| `/gestion paiement @membre [montant]` | le membre a payé sa dette en jeu (vide = toute la dette) |
 | `/gestion payer @membre [montant]` | la guilde a versé en jeu ce qu'elle devait au membre |
 | `/gestion ajouter @membre <montant> [raison]` | donner des pièces |
 | `/gestion retirer @membre <montant> [raison]` | retirer des pièces |

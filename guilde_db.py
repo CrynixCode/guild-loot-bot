@@ -408,7 +408,8 @@ class GuildDB:
             "SELECT id FROM auctions WHERE status='open' AND end_at<=?", (now,))]
 
     def finish(self, aid):
-        """Termine l'enchère : le gagnant paie, l'argent est partagé entre les membres du raid."""
+        """Termine l'enchère. Le gagnant paie en jeu (sa balance ne bouge pas) ;
+        le prix est partagé entre les membres du raid (crédité sur leur balance)."""
         a = self.get_auction(aid)
         if not a or a["status"] != "open":
             return None
@@ -426,27 +427,20 @@ class GuildDB:
                 self.c.execute("UPDATE auctions SET status='unsold' WHERE id=?", (aid,))
             return {"status": "unsold", "item": a["item"], "mode": a["mode"]}
 
-        before = self.balance(g, winner)
         members = self.members(a["raid_id"])
         share = price // len(members) if members else 0
         rest = price - share * len(members)
         label = f"enchère #{aid} : {a['item']}"
         with self.c:
-            self._add(g, winner, -price, f"achat {label}")
             for m in members:
                 self._add(g, m, share, f"part {label}")
             if rest:
                 self._add(g, BANQUE, rest, f"reste {label}")
             self.c.execute("UPDATE auctions SET status='done', winner_id=?, price=? WHERE id=?",
                            (winner, price, aid))
-        # ce que le gagnant doit payer en jeu = de combien sa dette a augmenté
-        # (son solde positif et sa propre part du raid sont utilisés d'abord)
-        after = self.balance(g, winner)
-        to_pay = max(0, -after) - max(0, -before)
         return {"status": "done", "item": a["item"], "winner": winner, "price": price,
                 "mode": a["mode"], "entrants": len(ents),
-                "members": members, "share": share, "rest": rest, "to_pay": to_pay,
-                "balance_after": after}
+                "members": members, "share": share, "rest": rest}
 
     def reset_auctions(self, g):
         """Efface toutes les enchères terminées du serveur et repart au numéro 1.

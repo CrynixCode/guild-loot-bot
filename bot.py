@@ -225,9 +225,7 @@ async def close_auction(aid):
                    f"💰 {len(res['members'])} participants reçoivent chacun {m(res['share'])}.")
             if res["rest"]:
                 txt += f" (reste de {m(res['rest'])} pour la banque de guilde)"
-            if res["to_pay"] > 0:
-                txt += (f"\n🧾 <@{res['winner']}> doit payer {m(res['to_pay'])} **en jeu** à un officier. "
-                        f"Ensuite, l'officier tape `/gestion paiement`.")
+            txt += f"\n🧾 <@{res['winner']}> paie {m(res['price'])} **en jeu** à un officier."
             await ch.send(txt)
     return res
 
@@ -293,19 +291,6 @@ async def classement(inter: discord.Interaction):
     await inter.response.send_message(embed=e, allowed_mentions=discord.AllowedMentions.none())
 
 
-@tree.command(name="dettes", description="Qui doit encore payer ses enchères en jeu")
-@app_commands.guild_only()
-async def dettes(inter: discord.Interaction):
-    rows = db.debts(inter.guild_id)
-    if not rows:
-        await inter.response.send_message("✅ Personne ne doit rien à la guilde.")
-        return
-    lines = [f"<@{r['user_id']}> doit {m(-r['amount'])}" for r in rows]
-    e = discord.Embed(title="🧾 À payer en jeu", description="\n".join(lines), color=0xE74C3C)
-    e.set_footer(text="Après paiement en jeu, un officier tape /gestion paiement")
-    await inter.response.send_message(embed=e, allowed_mentions=discord.AllowedMentions.none())
-
-
 @tree.command(name="historique", description="Les derniers mouvements d'argent")
 @app_commands.guild_only()
 @app_commands.describe(membre="Le membre à regarder (toi si vide)")
@@ -338,21 +323,6 @@ async def g_retirer(inter: discord.Interaction, membre: discord.Member,
                     montant: app_commands.Range[int, 1], raison: str = "retrait officier"):
     new = db.add(inter.guild_id, membre.id, -montant, f"{raison} (par {inter.user.display_name})")
     await inter.response.send_message(f"✅ -{m(montant)} pour {membre.mention}. Nouveau solde : {m(new)}")
-
-
-@gestion.command(name="paiement", description="Un membre a payé sa dette en jeu")
-@app_commands.describe(membre="Qui a payé", montant="Combien (vide = toute sa dette)")
-async def g_paiement(inter: discord.Interaction, membre: discord.Member,
-                     montant: app_commands.Range[int, 1] | None = None):
-    debt = -db.balance(inter.guild_id, membre.id)
-    if debt <= 0:
-        await inter.response.send_message(f"{membre.mention} ne doit rien.", ephemeral=True)
-        return
-    montant = montant or debt
-    new = db.add(inter.guild_id, membre.id, montant,
-                 f"payé en jeu (reçu par {inter.user.display_name})")
-    reste = f"Il reste {m(-new)} à payer." if new < 0 else "Dette réglée ✅"
-    await inter.response.send_message(f"💵 {membre.mention} a payé {m(montant)} en jeu. {reste}")
 
 
 @gestion.command(name="payer", description="La guilde a versé en jeu ce qu'elle doit à un membre")
@@ -676,7 +646,7 @@ async def e_reset(inter: discord.Interaction, confirmer: bool):
             ephemeral=True)
         return
     await inter.response.send_message(
-        f"🧹 {n} enchère(s) effacée(s). La prochaine sera la **#1**. Les soldes et dettes ne changent pas.")
+        f"🧹 {n} enchère(s) effacée(s). La prochaine sera la **#1**. Les balances ne changent pas.")
 
 
 @tree.command(name="encherir",description="Miser sur une enchère")
