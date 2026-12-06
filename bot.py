@@ -238,7 +238,7 @@ async def auction_clock():
 
 
 # ================================================================== soldes
-@tree.command(name="solde", description="Voir ton solde (ou celui d'un membre)")
+@tree.command(name="bal", description="Voir ta balance (ou celle d'un membre)")
 @app_commands.guild_only()
 @app_commands.describe(membre="Le membre à regarder (toi si vide)")
 async def solde(inter: discord.Interaction, membre: discord.Member | None = None):

@@ -25,7 +25,7 @@ Sécurités incluses :
 
 | commande | ce qu'elle fait |
 |---|---|
-| `/solde [membre]` | voir un solde |
+| `/bal [membre]` | voir une balance (un solde) |
 | `/classement` | les plus riches + la banque de guilde |
 | `/historique [membre]` | les derniers gains et dépenses |
 | `/encheres` | les enchères en cours |
