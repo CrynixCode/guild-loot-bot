@@ -559,7 +559,7 @@ enchere = app_commands.Group(name="enchere", description="Gérer les enchères (
 @enchere.command(name="lancer", description="Mettre un loot aux enchères (mises ou tirage au sort)")
 @app_commands.describe(
     raid_id="Le raid où l'objet a été looté (ses membres se partagent l'argent)",
-    objet="Nom de l'objet (ou « Loot du raid »)",
+    nom="Nom de l'objet (ou « Loot du raid »)",
     mode="Enchère avec mises, ou prix fixe + tirage au sort parmi les inscrits",
     prix_min="Mises : mise de départ. Tirage : le prix fixe (si pas de total_loot)",
     duree_minutes="Durée avant la fin (ou avant le tirage)",
@@ -573,7 +573,7 @@ enchere = app_commands.Group(name="enchere", description="Gérer les enchères (
     remise=[app_commands.Choice(name="Ville (−18 %)", value="ville"),
             app_commands.Choice(name="HO (−22,5 %)", value="ho"),
             app_commands.Choice(name="Aucune", value="aucune")])
-async def e_lancer(inter: discord.Interaction, raid_id: int, objet: str,
+async def e_lancer(inter: discord.Interaction, raid_id: int, nom: str,
                    mode: app_commands.Choice[str] | None = None,
                    prix_min: app_commands.Range[int, 1] | None = None,
                    duree_minutes: app_commands.Range[int, 1, 1440] = 5,
@@ -606,7 +606,7 @@ async def e_lancer(inter: discord.Interaction, raid_id: int, objet: str,
         return
     else:
         price = 10
-    aid = db.create_auction(inter.guild_id, raid_id, objet, price, pas, duree_minutes * 60,
+    aid = db.create_auction(inter.guild_id, raid_id, nom, price, pas, duree_minutes * 60,
                             mode=kind, loot_total=total_loot,
                             repairs=reparations if total_loot is not None else None, remise=rem)
     a = db.get_auction(aid)
