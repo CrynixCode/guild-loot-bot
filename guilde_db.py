@@ -3,6 +3,7 @@
 Les données sont rangées dans un petit fichier (guilde.db) à côté du bot.
 Ce fichier ne parle pas à Discord : il fait juste les calculs, comme ça on peut le tester tout seul.
 """
+import random
 import sqlite3
 import time
 
@@ -36,7 +37,26 @@ CREATE TABLE IF NOT EXISTS links(
 CREATE TABLE IF NOT EXISTS link_history(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER,
     player_id TEXT, player_name TEXT, action TEXT, by_user INTEGER, at REAL);
+CREATE TABLE IF NOT EXISTS entries(
+    auction_id INTEGER, user_id INTEGER, at REAL, PRIMARY KEY(auction_id, user_id));
 """
+
+# Colonnes ajoutées après coup : on les AJOUTE seulement si elles manquent (jamais rien d'effacé).
+NEW_COLUMNS = {
+    "auctions": [("mode", "TEXT DEFAULT 'mises'"), ("loot_total", "INTEGER"),
+                 ("repairs", "INTEGER"), ("remise", "TEXT")],
+}
+
+# Remise sur le loot : (nom affiché, pourcentage en dixièmes de %)
+REMISES = {"ville": ("Ville", 180), "ho": ("HO", 225)}
+
+
+def loot_price(total, repairs, remise):
+    """(total du loot + réparations) - remise = ce que paie l'acheteur (arrondi vers le bas)."""
+    base = total + repairs
+    if remise not in REMISES:
+        return base
+    return base * (1000 - REMISES[remise][1]) // 1000
 
 
 class GuildDB:
@@ -44,6 +64,12 @@ class GuildDB:
         self.c = sqlite3.connect(path)
         self.c.row_factory = sqlite3.Row
         self.c.executescript(SCHEMA)
+        with self.c:
+            for table, cols in NEW_COLUMNS.items():
+                have = {r["name"] for r in self.c.execute(f"PRAGMA table_info({table})")}
+                for name, decl in cols:
+                    if name not in have:
+                        self.c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     # ---------------------------------------------------------------- soldes
     def balance(self, g, u):
@@ -174,6 +200,14 @@ class GuildDB:
             self.c.execute(
                 f"DELETE FROM bids WHERE user_id=? AND auction_id IN "
                 f"({','.join('?' * len(open_ids)) or 'NULL'})", (u, *open_ids))
+            for (aid,) in self.c.execute(
+                    f"SELECT auction_id FROM entries WHERE user_id=? AND auction_id IN "
+                    f"({','.join('?' * len(open_ids)) or 'NULL'})", (u, *open_ids)).fetchall():
+                if aid not in bids_auctions:
+                    bids_auctions.append(aid)
+            self.c.execute(
+                f"DELETE FROM entries WHERE user_id=? AND auction_id IN "
+                f"({','.join('?' * len(open_ids)) or 'NULL'})", (u, *open_ids))
             self.c.execute("DELETE FROM links WHERE guild_id=? AND user_id=?", (g, u))
             self.c.execute("DELETE FROM link_history WHERE guild_id=? AND user_id=?", (g, u))
             self.c.execute("DELETE FROM balances WHERE guild_id=? AND user_id=?", (g, u))
@@ -200,6 +234,13 @@ class GuildDB:
             self.c.execute(
                 "UPDATE bids SET user_id=? WHERE user_id=? AND auction_id IN "
                 "(SELECT id FROM auctions WHERE guild_id=? AND status='open')", (new, old, g))
+            self.c.execute(
+                "INSERT OR IGNORE INTO entries(auction_id, user_id, at) "
+                "SELECT auction_id, ?, at FROM entries WHERE user_id=? AND auction_id IN "
+                "(SELECT id FROM auctions WHERE guild_id=? AND status='open')", (new, old, g))
+            self.c.execute(
+                "DELETE FROM entries WHERE user_id=? AND auction_id IN "
+                "(SELECT id FROM auctions WHERE guild_id=? AND status='open')", (old, g))
             if old_link:
                 self.c.execute("DELETE FROM links WHERE guild_id=? AND user_id=?", (g, old))
                 self._log_link(g, old, old_link["player_id"], old_link["player_name"],
@@ -266,12 +307,39 @@ class GuildDB:
             self.c.execute("UPDATE raids SET closed=1 WHERE id=?", (rid,))
 
     # -------------------------------------------------------------- enchères
-    def create_auction(self, g, rid, item, min_bid, step, duration_s):
+    def create_auction(self, g, rid, item, min_bid, step, duration_s, mode="mises",
+                       loot_total=None, repairs=None, remise=None):
+        """mode 'mises' : enchère classique (min_bid = mise de départ).
+        mode 'tirage' : prix fixe (min_bid), un gagnant tiré au sort parmi les inscrits."""
         with self.c:
             cur = self.c.execute(
-                "INSERT INTO auctions(guild_id, raid_id, item, min_bid, step, end_at) "
-                "VALUES(?,?,?,?,?,?)", (g, rid, item, min_bid, step, time.time() + duration_s))
+                "INSERT INTO auctions(guild_id, raid_id, item, min_bid, step, end_at, mode, "
+                "loot_total, repairs, remise) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (g, rid, item, min_bid, step, time.time() + duration_s, mode,
+                 loot_total, repairs, remise))
         return cur.lastrowid
+
+    def entries(self, aid):
+        return [r[0] for r in self.c.execute(
+            "SELECT user_id FROM entries WHERE auction_id=? ORDER BY at", (aid,))]
+
+    def toggle_entry(self, g, aid, u, now=None):
+        """Inscrit (ou désinscrit s'il l'était déjà) un joueur au tirage. Renvoie (ok, message)."""
+        now = now or time.time()
+        a = self.get_auction(aid, g)
+        if not a or a["mode"] != "tirage":
+            return False, f"Le tirage #{aid} n'existe pas."
+        if a["status"] != "open" or now >= a["end_at"]:
+            return False, f"Le tirage #{aid} est terminé."
+        with self.c:
+            if self.c.execute("DELETE FROM entries WHERE auction_id=? AND user_id=?",
+                              (aid, u)).rowcount:
+                return True, f"Tu es désinscrit du tirage **{a['item']}**."
+            self.c.execute("INSERT INTO entries(auction_id, user_id, at) VALUES(?,?,?)",
+                           (aid, u, now))
+        prix = f"{a['min_bid']:,}".replace(",", " ")
+        return True, (f"🎟️ Tu es inscrit au tirage **{a['item']}** (prix fixe {prix}). "
+                      f"Reclique pour te désinscrire.")
 
     def set_message(self, aid, channel_id, message_id):
         with self.c:
@@ -318,6 +386,8 @@ class GuildDB:
         a = self.get_auction(aid, g)
         if not a:
             return False, f"L'enchère #{aid} n'existe pas."
+        if a["mode"] == "tirage":
+            return False, f"#{aid} est un tirage au sort : clique sur « Je participe » sous le message."
         if a["status"] != "open" or now >= a["end_at"]:
             return False, f"L'enchère #{aid} est terminée."
         need = self.next_min(a)
@@ -343,13 +413,19 @@ class GuildDB:
         if not a or a["status"] != "open":
             return None
         g = a["guild_id"]
-        top = self.top_bid(aid)
-        if not top:
+        if a["mode"] == "tirage":
+            ents = self.entries(aid)
+            winner = random.SystemRandom().choice(ents) if ents else None
+            price = a["min_bid"]
+        else:
+            top = self.top_bid(aid)
+            ents = []
+            winner, price = (top["user_id"], top["amount"]) if top else (None, 0)
+        if winner is None:
             with self.c:
                 self.c.execute("UPDATE auctions SET status='unsold' WHERE id=?", (aid,))
-            return {"status": "unsold", "item": a["item"]}
+            return {"status": "unsold", "item": a["item"], "mode": a["mode"]}
 
-        winner, price = top["user_id"], top["amount"]
         before = self.balance(g, winner)
         members = self.members(a["raid_id"])
         share = price // len(members) if members else 0
@@ -368,6 +444,7 @@ class GuildDB:
         after = self.balance(g, winner)
         to_pay = max(0, -after) - max(0, -before)
         return {"status": "done", "item": a["item"], "winner": winner, "price": price,
+                "mode": a["mode"], "entrants": len(ents),
                 "members": members, "share": share, "rest": rest, "to_pay": to_pay,
                 "balance_after": after}
 
@@ -379,6 +456,8 @@ class GuildDB:
         n = self.c.execute("SELECT COUNT(*) FROM auctions WHERE guild_id=?", (g,)).fetchone()[0]
         with self.c:
             self.c.execute("DELETE FROM bids WHERE auction_id IN "
+                           "(SELECT id FROM auctions WHERE guild_id=?)", (g,))
+            self.c.execute("DELETE FROM entries WHERE auction_id IN "
                            "(SELECT id FROM auctions WHERE guild_id=?)", (g,))
             self.c.execute("DELETE FROM auctions WHERE guild_id=?", (g,))
             # le compteur ne repart à 1 que si plus aucune enchère n'existe (tous serveurs)

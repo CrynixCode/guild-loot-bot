@@ -12,7 +12,7 @@ from discord.ext import tasks
 from dotenv import load_dotenv
 
 import albion
-from guilde_db import BANQUE, GuildDB
+from guilde_db import BANQUE, REMISES, GuildDB, loot_price
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN", "")
@@ -70,10 +70,28 @@ def auction_embed(a):
     raid = db.get_raid(a["guild_id"], a["raid_id"])
     members = db.members(a["raid_id"])
     colors = {"open": 0xF1C40F, "done": 0x2ECC71, "unsold": 0x95A5A6, "cancelled": 0xE74C3C}
-    e = discord.Embed(title=f"🪙 Enchère #{a['id']} : {a['item']}", color=colors[a["status"]])
+    tirage = a["mode"] == "tirage"
+    title = f"🎲 Tirage #{a['id']} : {a['item']}" if tirage else f"🪙 Enchère #{a['id']} : {a['item']}"
+    e = discord.Embed(title=title, color=colors[a["status"]])
     e.add_field(name="Raid", value=f"#{raid['id']} {raid['name']} ({len(members)} participants)"
                 if raid else "raid supprimé")
-    if a["status"] == "open":
+    if a["loot_total"] is not None:
+        calc = f"{m(a['loot_total'])} + {m(a['repairs'] or 0)} de réparations"
+        if a["remise"] in REMISES:
+            name, pct = REMISES[a["remise"]]
+            calc = f"({calc}) − {pct / 10:g} % ({name})".replace(".", ",")
+        e.add_field(name="Calcul du prix", value=f"{calc} = {m(a['min_bid'])}", inline=False)
+    if tirage and a["status"] == "open":
+        ents = db.entries(a["id"])
+        e.add_field(name="Prix fixe", value=m(a["min_bid"]))
+        e.add_field(name="Inscrits", value=str(len(ents)))
+        e.add_field(name="Tirage", value=f"<t:{int(a['end_at'])}:R>", inline=False)
+        if ents:
+            e.add_field(name="Participants", inline=False,
+                        value=" ".join(f"<@{u}>" for u in ents)[:1000])
+        e.set_footer(text="Clique sur « Je participe » pour t'inscrire (reclique pour te désinscrire). "
+                          "Un gagnant est tiré au sort à la fin et paie le prix fixe.")
+    elif a["status"] == "open":
         e.add_field(name="Meilleure offre",
                     value=f"{m(top['amount'])} par <@{top['user_id']}>" if top else "aucune")
         e.add_field(name="Mise minimum", value=m(db.next_min(a)))
@@ -81,22 +99,26 @@ def auction_embed(a):
         e.set_footer(text="Clique sur un bouton ou tape /encherir. Une mise dans les 30 dernières "
                           "secondes prolonge de 30 s.")
     elif a["status"] == "done":
-        e.add_field(name="Gagnant", value=f"<@{a['winner_id']}> pour {m(a['price'])}")
+        e.add_field(name="Gagnant" + (" (tiré au sort)" if tirage else ""),
+                    value=f"<@{a['winner_id']}> pour {m(a['price'])}")
         share = a["price"] // len(members) if members else 0
         e.add_field(name="Partage", value=f"{m(share)} par participant")
     elif a["status"] == "unsold":
-        e.description = "Personne n'a misé."
+        e.description = "Personne ne s'est inscrit." if tirage else "Personne n'a misé."
     else:
         e.description = "Enchère annulée."
     return e
 
 
 class BidButton(discord.ui.DynamicItem[discord.ui.Button],
-                template=r"bid:(?P<aid>\d+):(?P<kind>min|custom)"):
+                template=r"bid:(?P<aid>\d+):(?P<kind>min|custom|join)"):
     """Boutons sous l'enchère. Ils marchent même après un redémarrage du bot."""
 
     def __init__(self, aid: int, kind: str):
-        if kind == "min":
+        if kind == "join":
+            btn = discord.ui.Button(label="Je participe", emoji="🎟️",
+                                    style=discord.ButtonStyle.success, custom_id=f"bid:{aid}:join")
+        elif kind == "min":
             btn = discord.ui.Button(label="Miser le minimum", emoji="⬆️",
                                     style=discord.ButtonStyle.success, custom_id=f"bid:{aid}:min")
         else:
@@ -110,6 +132,13 @@ class BidButton(discord.ui.DynamicItem[discord.ui.Button],
         return cls(int(match["aid"]), match["kind"])
 
     async def callback(self, interaction: discord.Interaction):
+        if self.kind == "join":
+            async with lock:
+                ok, msg = db.toggle_entry(interaction.guild_id, self.aid, interaction.user.id)
+            await interaction.response.send_message(msg, ephemeral=True)
+            if ok:
+                await refresh_message(db.get_auction(self.aid))
+            return
         if self.kind == "custom":
             await interaction.response.send_modal(BidModal(self.aid))
             return
@@ -120,10 +149,13 @@ class BidButton(discord.ui.DynamicItem[discord.ui.Button],
         await do_bid(interaction, self.aid, db.next_min(a))
 
 
-def auction_view(aid):
+def auction_view(aid, mode="mises"):
     v = discord.ui.View(timeout=None)
-    v.add_item(BidButton(aid, "min"))
-    v.add_item(BidButton(aid, "custom"))
+    if mode == "tirage":
+        v.add_item(BidButton(aid, "join"))
+    else:
+        v.add_item(BidButton(aid, "min"))
+        v.add_item(BidButton(aid, "custom"))
     return v
 
 
@@ -148,7 +180,7 @@ async def refresh_message(a):
         return
     try:
         ch = client.get_channel(a["channel_id"]) or await client.fetch_channel(a["channel_id"])
-        view = auction_view(a["id"]) if a["status"] == "open" else None
+        view = auction_view(a["id"], a["mode"]) if a["status"] == "open" else None
         await ch.get_partial_message(a["message_id"]).edit(embed=auction_embed(a), view=view)
     except discord.HTTPException:
         pass
@@ -180,9 +212,15 @@ async def close_auction(aid):
     ch = client.get_channel(a["channel_id"]) if a["channel_id"] else None
     if ch:
         if res["status"] == "unsold":
-            await ch.send(f"⌛ Enchère #{aid} **{res['item']}** : personne n'a misé.")
+            if res["mode"] == "tirage":
+                await ch.send(f"⌛ Tirage #{aid} **{res['item']}** : personne ne s'est inscrit.")
+            else:
+                await ch.send(f"⌛ Enchère #{aid} **{res['item']}** : personne n'a misé.")
         else:
-            txt = (f"🎉 <@{res['winner']}> remporte **{res['item']}** pour {m(res['price'])} !\n"
+            txt = ""
+            if res["mode"] == "tirage":
+                txt = f"🎲 Tirage au sort parmi **{res['entrants']}** inscrit(s)...\n"
+            txt += (f"🎉 <@{res['winner']}> remporte **{res['item']}** pour {m(res['price'])} !\n"
                    f"💰 {len(res['members'])} participants reçoivent chacun {m(res['share'])}.")
             if res["rest"]:
                 txt += f" (reste de {m(res['rest'])} pour la banque de guilde)"
@@ -518,23 +556,61 @@ enchere = app_commands.Group(name="enchere", description="Gérer les enchères (
                              guild_only=True, default_permissions=ADMIN)
 
 
-@enchere.command(name="lancer", description="Mettre un loot aux enchères")
-@app_commands.describe(raid_id="Le raid où l'objet a été looté (ses membres se partagent l'argent)",
-                       objet="Nom de l'objet", prix_min="Mise de départ",
-                       duree_minutes="Durée de l'enchère", pas="Écart minimum entre deux mises")
+@enchere.command(name="lancer", description="Mettre un loot aux enchères (mises ou tirage au sort)")
+@app_commands.describe(
+    raid_id="Le raid où l'objet a été looté (ses membres se partagent l'argent)",
+    objet="Nom de l'objet (ou « Loot du raid »)",
+    mode="Enchère avec mises, ou prix fixe + tirage au sort parmi les inscrits",
+    prix_min="Mises : mise de départ. Tirage : le prix fixe (si pas de total_loot)",
+    duree_minutes="Durée avant la fin (ou avant le tirage)",
+    pas="Mises : écart minimum entre deux mises",
+    total_loot="Valeur totale du loot : le prix est calculé tout seul",
+    reparations="Prix des réparations, ajouté au total",
+    remise="Remise retirée du total : Ville 18 % ou HO 22,5 %")
+@app_commands.choices(
+    mode=[app_commands.Choice(name="Enchère avec mises", value="mises"),
+          app_commands.Choice(name="Prix fixe + tirage au sort", value="tirage")],
+    remise=[app_commands.Choice(name="Ville (−18 %)", value="ville"),
+            app_commands.Choice(name="HO (−22,5 %)", value="ho"),
+            app_commands.Choice(name="Aucune", value="aucune")])
 async def e_lancer(inter: discord.Interaction, raid_id: int, objet: str,
-                   prix_min: app_commands.Range[int, 1] = 10,
+                   mode: app_commands.Choice[str] | None = None,
+                   prix_min: app_commands.Range[int, 1] | None = None,
                    duree_minutes: app_commands.Range[int, 1, 1440] = 5,
-                   pas: app_commands.Range[int, 1] = 5):
+                   pas: app_commands.Range[int, 1] = 5,
+                   total_loot: app_commands.Range[int, 1] | None = None,
+                   reparations: app_commands.Range[int, 0] = 0,
+                   remise: app_commands.Choice[str] | None = None):
     if not await check_raid(inter, raid_id):
         return
     if not db.members(raid_id):
         await inter.response.send_message(
             f"Le raid #{raid_id} n'a aucun participant : ajoute-les d'abord.", ephemeral=True)
         return
-    aid = db.create_auction(inter.guild_id, raid_id, objet, prix_min, pas, duree_minutes * 60)
+    kind = mode.value if mode else "mises"
+    rem = remise.value if remise and remise.value in REMISES else None
+    if total_loot is None and (reparations or rem):
+        await inter.response.send_message(
+            "Pour utiliser les réparations ou la remise, indique aussi `total_loot`.", ephemeral=True)
+        return
+    if total_loot is not None:
+        price = loot_price(total_loot, reparations, rem)
+        if price < 1:
+            await inter.response.send_message("Le prix calculé est trop petit.", ephemeral=True)
+            return
+    elif prix_min is not None:
+        price = prix_min
+    elif kind == "tirage":
+        await inter.response.send_message(
+            "Pour un tirage, indique le prix fixe (`prix_min`) ou le `total_loot`.", ephemeral=True)
+        return
+    else:
+        price = 10
+    aid = db.create_auction(inter.guild_id, raid_id, objet, price, pas, duree_minutes * 60,
+                            mode=kind, loot_total=total_loot,
+                            repairs=reparations if total_loot is not None else None, remise=rem)
     a = db.get_auction(aid)
-    await inter.response.send_message(embed=auction_embed(a), view=auction_view(aid))
+    await inter.response.send_message(embed=auction_embed(a), view=auction_view(aid, kind))
     msg = await inter.original_response()
     db.set_message(aid, msg.channel.id, msg.id)
 
@@ -594,6 +670,11 @@ async def encheres(inter: discord.Interaction):
         return
     lines = []
     for a in rows:
+        if a["mode"] == "tirage":
+            n = len(db.entries(a["id"]))
+            lines.append(f"`#{a['id']}` 🎲 **{a['item']}** : tirage à prix fixe {m(a['min_bid'])}, "
+                         f"{n} inscrit(s), tirage <t:{int(a['end_at'])}:R>")
+            continue
         top = db.top_bid(a["id"])
         best = f"{m(top['amount'])} (<@{top['user_id']}>)" if top else "aucune mise"
         lines.append(f"`#{a['id']}` **{a['item']}** : {best}, fin <t:{int(a['end_at'])}:R>")
