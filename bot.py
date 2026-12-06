@@ -20,6 +20,7 @@ GUILD_ID = os.getenv("GUILD_ID", "").strip()
 MONNAIE = os.getenv("MONNAIE", "silver")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+SILVER_PNG = os.path.join(HERE, "assets", "silver.png")
 DB_FILE = os.path.join(HERE, "guilde.db")
 
 
@@ -243,12 +244,36 @@ async def auction_clock():
 @app_commands.describe(membre="Le membre à regarder (toi si vide)")
 async def solde(inter: discord.Interaction, membre: discord.Member | None = None):
     u = membre or inter.user
-    bal = db.balance(inter.guild_id, u.id)
-    if bal < 0:
-        txt = f"{u.mention} doit {m(-bal)} à la guilde (à payer en jeu)."
+    g = inter.guild_id
+    bal = db.balance(g, u.id)
+    me = u.id == inter.user.id
+    nombre = f"{abs(bal):,}".replace(",", " ")
+    if bal > 0:
+        color, signe = 0x2ECC71, "+"
+        statut = ("La guilde te doit cette somme." if me else f"La guilde doit cette somme à {u.mention}.")
+    elif bal < 0:
+        color, signe = 0xE74C3C, "−"
+        statut = ("Tu dois cette somme à la guilde : paie-la en jeu à un officier." if me
+                  else f"{u.mention} doit cette somme à la guilde (à payer en jeu).")
     else:
-        txt = f"La guilde doit {m(bal)} à {u.mention}."
-    await inter.response.send_message(txt, ephemeral=True,
+        color, signe = 0x95A5A6, ""
+        statut = "Tout est réglé ✅"
+    e = discord.Embed(title="Balance", color=color,
+                      description=f"## {signe}{nombre} {MONNAIE}\n{statut}")
+    e.set_author(name=u.display_name, icon_url=u.display_avatar.url)
+    link = db.get_link(g, u.id)
+    e.add_field(name="⚔️ Personnage", value=f"**{link['player_name']}**" if link else "non lié (`/link`)")
+    last = db.history(g, u.id, limit=1)
+    if last:
+        t = last[0]
+        d = f"{t['delta']:+,}".replace(",", " ").replace("-", "−")
+        e.add_field(name="🕒 Dernier mouvement", value=f"{d} : {t['reason']}\n<t:{int(t['at'])}:R>")
+    e.set_footer(text="Loot Split • /historique pour tout le détail")
+    files = []
+    if os.path.exists(SILVER_PNG):
+        files.append(discord.File(SILVER_PNG, filename="silver.png"))
+        e.set_thumbnail(url="attachment://silver.png")
+    await inter.response.send_message(embed=e, files=files, ephemeral=True,
                                       allowed_mentions=discord.AllowedMentions.none())
 
 
