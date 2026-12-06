@@ -118,11 +118,14 @@ class GuildDB:
     def link(self, g, u, pid, name, by):
         """Lie un compte Discord à un personnage. Un compte = un personnage à la fois.
         Renvoie ('pris', autre_user) si le personnage est déjà lié à quelqu'un d'autre,
-        ('change', ancien_nom) si le joueur a changé de personnage, ou ('ok', None)."""
+        ('change', ancien_nom) si le joueur a changé de personnage, ('deja', nom) s'il était
+        déjà lié à ce personnage, ou ('ok', None)."""
         other = self.link_of_player(g, pid)
         if other and other["user_id"] != u:
             return "pris", other["user_id"]
         old = self.get_link(g, u)
+        if old and old["player_id"] == pid and old["player_name"] == name:
+            return "deja", name
         with self.c:
             self.c.execute("DELETE FROM links WHERE guild_id=? AND user_id=?", (g, u))
             self.c.execute(

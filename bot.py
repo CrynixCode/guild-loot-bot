@@ -633,6 +633,10 @@ async def do_link(inter: discord.Interaction, target: discord.abc.User, pseudo: 
             f"**{p['Name']}** est déjà lié à <@{extra}>. Si c'est un changement de compte Discord, "
             f"un officier peut utiliser `/joueur transferer`.", ephemeral=True)
         return
+    if res == "deja":
+        who_ = "Ton compte est" if target.id == inter.user.id else f"Le compte de {target.mention} est"
+        await inter.followup.send(f"✅ {who_} déjà lié à **{extra}**.", ephemeral=True)
+        return
     warn = await set_role(inter.guild, target.id, True)
     if res == "change":
         txt = f"🔁 {target.mention} passe de **{extra}** à **{p['Name']}**. Son solde ne change pas."
