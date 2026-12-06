@@ -19,7 +19,35 @@ TOKEN = os.getenv("DISCORD_TOKEN", "")
 GUILD_ID = os.getenv("GUILD_ID", "").strip()
 MONNAIE = os.getenv("MONNAIE", "silver")
 
-db = GuildDB(os.path.join(os.path.dirname(os.path.abspath(__file__)), "guilde.db"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+DB_FILE = os.path.join(HERE, "guilde.db")
+
+
+def backup_db(keep=20):
+    """Copie de sécurité de la base à chaque démarrage (soldes, liens...). Garde les 20 dernières."""
+    import sqlite3
+    import time
+    if not os.path.exists(DB_FILE):
+        return
+    folder = os.path.join(HERE, "sauvegardes")
+    os.makedirs(folder, exist_ok=True)
+    dest = os.path.join(folder, time.strftime("guilde-%Y%m%d-%H%M%S.db"))
+    src, dst = sqlite3.connect(DB_FILE), sqlite3.connect(dest)
+    with dst:
+        src.backup(dst)
+    src.close()
+    dst.close()
+    old = sorted(f for f in os.listdir(folder) if f.startswith("guilde-") and f.endswith(".db"))
+    for f in old[:-keep]:
+        os.remove(os.path.join(folder, f))
+    print(f"Sauvegarde de la base : sauvegardes/{os.path.basename(dest)}")
+
+
+try:
+    backup_db()
+except Exception as e:  # une sauvegarde ratée ne doit jamais empêcher le bot de démarrer
+    print("Sauvegarde impossible :", repr(e))
+db = GuildDB(DB_FILE)
 lock = asyncio.Lock()  # une seule enchère traitée à la fois -> pas de bug de double mise
 
 intents = discord.Intents.default()  # inclut les salons vocaux (pour /raid vocal)

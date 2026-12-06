@@ -9,3 +9,6 @@
 
 __pycache__/
 *.pyc
+
+# Sauvegardes automatiques de la base
+sauvegardes/
