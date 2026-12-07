@@ -271,7 +271,7 @@ async def solde(inter: discord.Interaction, membre: discord.Member | None = None
     if os.path.exists(SILVER_PNG):
         files.append(discord.File(SILVER_PNG, filename="silver.png"))
         e.set_thumbnail(url="attachment://silver.png")
-    await inter.response.send_message(embed=e, files=files, ephemeral=True,
+    await inter.response.send_message(embed=e, files=files,
                                       allowed_mentions=discord.AllowedMentions.none())
 
 
