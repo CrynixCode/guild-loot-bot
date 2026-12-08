@@ -52,8 +52,8 @@ REMISES = {"ville": ("Ville", 180), "ho": ("HO", 225)}
 
 
 def loot_price(total, repairs, remise):
-    """(total du loot + réparations) - remise = ce que paie l'acheteur (arrondi vers le bas)."""
-    base = total + repairs
+    """(total du loot - réparations) - remise = ce que paie l'acheteur (arrondi vers le bas)."""
+    base = total - repairs
     if remise not in REMISES:
         return base
     return base * (1000 - REMISES[remise][1]) // 1000

@@ -77,7 +77,7 @@ def auction_embed(a):
     e.add_field(name="Raid", value=f"#{raid['id']} {raid['name']} ({len(members)} participants)"
                 if raid else "raid supprimé")
     if a["loot_total"] is not None:
-        calc = f"{m(a['loot_total'])} + {m(a['repairs'] or 0)} de réparations"
+        calc = f"{m(a['loot_total'])} − {m(a['repairs'] or 0)} de réparations"
         if a["remise"] in REMISES:
             name, pct = REMISES[a["remise"]]
             calc = f"({calc}) − {pct / 10:g} % ({name})".replace(".", ",")
@@ -560,7 +560,7 @@ enchere = app_commands.Group(name="enchere", description="Gérer les enchères (
     duree_minutes="Durée avant la fin (ou avant le tirage)",
     pas="Mises : écart minimum entre deux mises",
     total_loot="Valeur totale du loot : le prix est calculé tout seul",
-    reparations="Prix des réparations, ajouté au total",
+    reparations="Prix des réparations, retiré du total",
     remise="Remise retirée du total : Ville 18 % ou HO 22,5 %")
 @app_commands.choices(
     mode=[app_commands.Choice(name="Enchère avec mises", value="mises"),
