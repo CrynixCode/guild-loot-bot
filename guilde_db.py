@@ -319,6 +319,25 @@ class GuildDB:
                  loot_total, repairs, remise))
         return cur.lastrowid
 
+    def add_to_total(self, g, aid, amount):
+        """Ajoute un montant au total du loot d'un lootsplit en cours et recalcule le prix
+        (réparations et remise comprises). Renvoie (statut, enchère)."""
+        a = self.get_auction(aid, g)
+        if not a or a["status"] != "open":
+            return "absente", a
+        if a["loot_total"] is None:
+            return "sans_total", a
+        if a["mode"] != "tirage" and self.top_bid(aid):
+            return "deja_mise", a
+        total = a["loot_total"] + amount
+        price = loot_price(total, a["repairs"] or 0, a["remise"])
+        if price < 1:
+            return "trop_petit", a
+        with self.c:
+            self.c.execute("UPDATE auctions SET loot_total=?, min_bid=? WHERE id=?",
+                           (total, price, aid))
+        return "ok", self.get_auction(aid)
+
     def entries(self, aid):
         return [r[0] for r in self.c.execute(
             "SELECT user_id FROM entries WHERE auction_id=? ORDER BY at", (aid,))]

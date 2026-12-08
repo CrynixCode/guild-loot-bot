@@ -610,6 +610,31 @@ async def e_lancer(inter: discord.Interaction, raid_id: int, nom: str,
     db.set_message(aid, msg.channel.id, msg.id)
 
 
+@enchere.command(name="ajouter", description="Ajouter un montant au total du loot d'un lootsplit en cours")
+@app_commands.describe(enchere_id="Numéro de l'enchère ou du tirage (#)",
+                       montant="Montant à ajouter au total du loot")
+async def e_ajouter(inter: discord.Interaction, enchere_id: int,
+                    montant: app_commands.Range[int, 1]):
+    async with lock:
+        before = db.get_auction(enchere_id, inter.guild_id)
+        res, a = db.add_to_total(inter.guild_id, enchere_id, montant)
+    msgs = {
+        "absente": "Pas d'enchère ouverte avec ce numéro.",
+        "sans_total": "Cette enchère a été lancée sans `total_loot` : il n'y a pas de total à compléter.",
+        "deja_mise": "Quelqu'un a déjà misé : on ne peut plus changer le prix de départ.",
+        "trop_petit": "Le prix calculé est trop petit.",
+    }
+    if res != "ok":
+        await inter.response.send_message(msgs[res], ephemeral=True)
+        return
+    await refresh_message(a)
+    quoi = "Prix fixe" if a["mode"] == "tirage" else "Mise de départ"
+    await inter.response.send_message(
+        f"➕ {m(montant)} ajouté au loot de **{a['item']}** (#{enchere_id}).\n"
+        f"Total du loot : {m(before['loot_total'])} → {m(a['loot_total'])}\n"
+        f"{quoi} : {m(before['min_bid'])} → {m(a['min_bid'])}")
+
+
 @enchere.command(name="finir", description="Terminer une enchère tout de suite")
 async def e_finir(inter: discord.Interaction, enchere_id: int):
     a = db.get_auction(enchere_id, inter.guild_id)
