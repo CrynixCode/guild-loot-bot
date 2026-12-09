@@ -60,6 +60,10 @@ Sécurités incluses :
 | `/joueur link @membre <pseudo>` / `/joueur delink @membre` | lier / délier quelqu'un à sa place |
 | `/joueur transferer @ancien @nouveau` | un joueur change de compte Discord : déplace solde, raids, mises et personnage |
 | `/joueur liste` | tous les membres liés |
+| `/roles creer #salon [titre] [texte] [image]` | poste un **panneau de rôles** permanent (titre, encadré avec le logo du serveur, boutons) |
+| `/roles ajouter <n°> @rôle [texte] [emoji] [couleur]` | ajoute (ou modifie) un bouton : un clic donne le rôle, un 2e clic le retire. Couleur : vert, rouge, bleu, gris |
+| `/roles retirer <n°> @rôle` / `/roles modifier <n°> [titre] [texte] [image]` | enlever un bouton / changer le texte ou l'image |
+| `/roles reposter <n°> [#salon]` / `/roles liste` / `/roles supprimer <n°> True` | reposter (ou déplacer) le panneau / voir les panneaux / le supprimer (les membres gardent leurs rôles) |
 
 ## Liens Discord ↔ Albion
 

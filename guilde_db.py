@@ -39,12 +39,20 @@ CREATE TABLE IF NOT EXISTS link_history(
     player_id TEXT, player_name TEXT, action TEXT, by_user INTEGER, at REAL);
 CREATE TABLE IF NOT EXISTS entries(
     auction_id INTEGER, user_id INTEGER, at REAL, PRIMARY KEY(auction_id, user_id));
+CREATE TABLE IF NOT EXISTS role_panels(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, channel_id INTEGER,
+    message_id INTEGER, title TEXT, description TEXT, created_at REAL);
+CREATE TABLE IF NOT EXISTS role_buttons(
+    panel_id INTEGER, role_id INTEGER, label TEXT, emoji TEXT, position INTEGER,
+    PRIMARY KEY(panel_id, role_id));
 """
 
 # Colonnes ajoutées après coup : on les AJOUTE seulement si elles manquent (jamais rien d'effacé).
 NEW_COLUMNS = {
     "auctions": [("mode", "TEXT DEFAULT 'mises'"), ("loot_total", "INTEGER"),
                  ("repairs", "INTEGER"), ("remise", "TEXT")],
+    "role_panels": [("image", "TEXT")],
+    "role_buttons": [("style", "TEXT DEFAULT 'vert'")],
 }
 
 # Remise sur le loot : (nom affiché, pourcentage en dixièmes de %)
@@ -190,6 +198,69 @@ class GuildDB:
         return self.c.execute(
             "SELECT * FROM link_history WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT ?",
             (g, u, limit)).fetchall()
+
+    # ---------------------------------------------------------- rôles-réaction
+    def create_panel(self, g, channel_id, title, description):
+        with self.c:
+            cur = self.c.execute(
+                "INSERT INTO role_panels(guild_id, channel_id, title, description, created_at) "
+                "VALUES(?,?,?,?,?)", (g, channel_id, title, description, time.time()))
+        return cur.lastrowid
+
+    def set_panel_message(self, pid, channel_id, message_id):
+        with self.c:
+            self.c.execute("UPDATE role_panels SET channel_id=?, message_id=? WHERE id=?",
+                           (channel_id, message_id, pid))
+
+    def update_panel_text(self, pid, title=None, description=None, image=None):
+        with self.c:
+            if image is not None:
+                self.c.execute("UPDATE role_panels SET image=? WHERE id=?", (image or None, pid))
+            if title is not None:
+                self.c.execute("UPDATE role_panels SET title=? WHERE id=?", (title, pid))
+            if description is not None:
+                self.c.execute("UPDATE role_panels SET description=? WHERE id=?", (description, pid))
+
+    def get_panel(self, pid, g=None):
+        row = self.c.execute("SELECT * FROM role_panels WHERE id=?", (pid,)).fetchone()
+        if row and g is not None and row["guild_id"] != g:
+            return None
+        return row
+
+    def panels(self, g):
+        return self.c.execute("SELECT * FROM role_panels WHERE guild_id=? ORDER BY id", (g,)).fetchall()
+
+    def panel_buttons(self, pid):
+        return self.c.execute(
+            "SELECT * FROM role_buttons WHERE panel_id=? ORDER BY position, rowid", (pid,)).fetchall()
+
+    def panel_has_role(self, pid, role_id):
+        return self.c.execute("SELECT 1 FROM role_buttons WHERE panel_id=? AND role_id=?",
+                              (pid, role_id)).fetchone() is not None
+
+    def set_panel_button(self, pid, role_id, label, emoji, style="vert"):
+        """Ajoute le bouton, ou le met à jour s'il existe déjà. Renvoie 'ajoute' ou 'modifie'."""
+        with self.c:
+            if self.panel_has_role(pid, role_id):
+                self.c.execute("UPDATE role_buttons SET label=?, emoji=?, style=? WHERE panel_id=? AND role_id=?",
+                               (label, emoji, style, pid, role_id))
+                return "modifie"
+            pos = self.c.execute("SELECT COALESCE(MAX(position),0)+1 FROM role_buttons WHERE panel_id=?",
+                                 (pid,)).fetchone()[0]
+            self.c.execute("INSERT INTO role_buttons(panel_id, role_id, label, emoji, position, style) "
+                           "VALUES(?,?,?,?,?,?)", (pid, role_id, label, emoji, pos, style))
+            return "ajoute"
+
+    def remove_panel_button(self, pid, role_id):
+        with self.c:
+            return self.c.execute("DELETE FROM role_buttons WHERE panel_id=? AND role_id=?",
+                                  (pid, role_id)).rowcount > 0
+
+    def delete_panel(self, pid):
+        """Efface seulement la configuration du panneau (aucune donnée de joueur)."""
+        with self.c:
+            self.c.execute("DELETE FROM role_buttons WHERE panel_id=?", (pid,))
+            self.c.execute("DELETE FROM role_panels WHERE id=?", (pid,))
 
     def remove_player(self, g, u):
         """Efface un joueur du bot : lien, solde, historique, raids et mises en cours.

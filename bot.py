@@ -933,14 +933,310 @@ async def j_supprimer(inter: discord.Interaction, membre: discord.User, confirme
     await inter.followup.send(txt + warn, allowed_mentions=discord.AllowedMentions.none())
 
 
-for grp in (gestion, raid, enchere, joueur):
+# ================================================================ rôles-réaction
+ROLE_COLOR = 0x5865F2
+DEFAULT_PANEL_TITLE = "Utilise les boutons ci-dessous pour obtenir tes rôles !"
+DEFAULT_PANEL_TEXT = "Tu peux retirer un rôle en cliquant de nouveau sur le bouton"
+STYLES = {"vert": discord.ButtonStyle.success, "rouge": discord.ButtonStyle.danger,
+          "bleu": discord.ButtonStyle.primary, "gris": discord.ButtonStyle.secondary}
+COULEURS = [app_commands.Choice(name=n, value=n) for n in ("vert", "rouge", "bleu", "gris")]
+
+
+def panel_message_kwargs(p):
+    """Le message du panneau : un titre, un encadré avec une image, et les boutons."""
+    e = discord.Embed(description=f"### __{p['description'] or DEFAULT_PANEL_TEXT}__", color=ROLE_COLOR)
+    guild = client.get_guild(p["guild_id"])
+    image = p["image"] or (guild.icon.url if guild and guild.icon else None)
+    if image:
+        e.set_thumbnail(url=image)
+    if not db.panel_buttons(p["id"]):
+        e.set_footer(text="Aucun rôle pour l'instant.")
+    return dict(content=f"## __{p['title'] or DEFAULT_PANEL_TITLE}__", embed=e, view=panel_view(p["id"]))
+
+
+class RoleButton(discord.ui.DynamicItem[discord.ui.Button],
+                 template=r"rr:(?P<pid>\d+):(?P<rid>\d+)"):
+    """Bouton qui donne / retire un rôle. Il marche même après un redémarrage du bot."""
+
+    def __init__(self, pid: int, rid: int, label: str = "Rôle", emoji: str | None = None,
+                 style: str | None = "vert"):
+        super().__init__(discord.ui.Button(label=label[:80], emoji=emoji or None,
+                                           style=STYLES.get(style or "vert", discord.ButtonStyle.success),
+                                           custom_id=f"rr:{pid}:{rid}"))
+        self.pid, self.rid = pid, rid
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["pid"]), int(match["rid"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        if not db.panel_has_role(self.pid, self.rid):
+            await interaction.response.send_message("Ce rôle n'est plus proposé ici.", ephemeral=True)
+            return
+        role = interaction.guild.get_role(self.rid)
+        if role is None:
+            await interaction.response.send_message("Ce rôle n'existe plus sur le serveur.", ephemeral=True)
+            return
+        member = interaction.user
+        try:
+            if role in member.roles:
+                await member.remove_roles(role, reason="Rôle-réaction")
+                msg = f"➖ Le rôle {role.mention} t'a été retiré."
+            else:
+                await member.add_roles(role, reason="Rôle-réaction")
+                msg = f"✅ Tu as reçu le rôle {role.mention}."
+        except discord.Forbidden:
+            msg = ("Je n'ai pas le droit de donner ce rôle. Un officier doit mettre mon rôle "
+                   "**au-dessus** de celui-ci et me donner la permission **Gérer les rôles**.")
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+def panel_view(pid):
+    v = discord.ui.View(timeout=None)
+    for b in db.panel_buttons(pid):
+        label = b["label"] or str(b["role_id"])
+        v.add_item(RoleButton(pid, b["role_id"], label, b["emoji"], b["style"]))
+    return v
+
+
+async def panel_message(p):
+    ch = client.get_channel(p["channel_id"])
+    if ch is None or not p["message_id"]:
+        return None
+    try:
+        return await ch.fetch_message(p["message_id"])
+    except (discord.NotFound, discord.Forbidden):
+        return None
+
+
+async def refresh_panel(p):
+    """Met à jour le message du panneau. Renvoie False s'il a disparu."""
+    msg = await panel_message(p)
+    if msg is None:
+        return False
+    await msg.edit(**panel_message_kwargs(p))
+    return True
+
+
+roles = app_commands.Group(name="roles", description="Rôles-réaction avec boutons (officiers)",
+                           guild_only=True, default_permissions=ADMIN)
+
+
+async def check_panel(inter, pid):
+    p = db.get_panel(pid, inter.guild_id)
+    if not p:
+        await inter.response.send_message(f"Panneau #{pid} introuvable. Voir `/roles liste`.", ephemeral=True)
+    return p
+
+
+def good_image(url):
+    return url is None or url == "" or url.startswith(("https://", "http://"))
+
+
+@roles.command(name="creer", description="Poster un panneau de rôles dans un salon")
+@app_commands.describe(salon="Le salon où mettre le message",
+                       titre="Le titre au-dessus (facultatif)",
+                       texte="Le texte dans l'encadré (facultatif)",
+                       image="Lien d'une image à droite (le logo du serveur si vide)")
+async def ro_creer(inter: discord.Interaction, salon: discord.TextChannel,
+                   titre: app_commands.Range[str, 1, 200] | None = None,
+                   texte: app_commands.Range[str, 1, 1000] | None = None,
+                   image: str | None = None):
+    perms = salon.permissions_for(inter.guild.me)
+    if not (perms.send_messages and perms.embed_links and perms.view_channel):
+        await inter.response.send_message(
+            f"Je ne peux pas écrire dans {salon.mention} (il me faut Voir le salon, Envoyer des messages "
+            "et Intégrer des liens).", ephemeral=True)
+        return
+    if not good_image(image):
+        await inter.response.send_message("L'image doit être un lien qui commence par https://", ephemeral=True)
+        return
+    await inter.response.defer(ephemeral=True)
+    pid = db.create_panel(inter.guild_id, salon.id, titre, texte)
+    if image:
+        db.update_panel_text(pid, image=image)
+    try:
+        msg = await salon.send(**panel_message_kwargs(db.get_panel(pid)))
+    except discord.HTTPException:
+        db.delete_panel(pid)
+        await inter.followup.send("Discord a refusé le message (vérifie le lien de l'image).", ephemeral=True)
+        return
+    db.set_panel_message(pid, salon.id, msg.id)
+    await inter.followup.send(
+        f"✅ Panneau **#{pid}** posté dans {salon.mention}.\n"
+        f"Ajoute des rôles avec `/roles ajouter panneau_id:{pid} role:@Rôle`.", ephemeral=True)
+
+
+@roles.command(name="ajouter", description="Ajouter (ou modifier) un bouton de rôle sur un panneau")
+@app_commands.describe(panneau_id="Le numéro du panneau", role="Le rôle à donner",
+                       texte="Le texte du bouton (le nom du rôle si vide)",
+                       emoji="Un emoji pour le bouton (facultatif)",
+                       couleur="La couleur du bouton (vert si vide)")
+@app_commands.choices(couleur=COULEURS)
+async def ro_ajouter(inter: discord.Interaction, panneau_id: int, role: discord.Role,
+                     texte: app_commands.Range[str, 1, 80] | None = None, emoji: str | None = None,
+                     couleur: app_commands.Choice[str] | None = None):
+    p = await check_panel(inter, panneau_id)
+    if not p:
+        return
+    me = inter.guild.me
+    if role.is_default() or role.managed:
+        await inter.response.send_message("Ce rôle ne peut pas être donné par un bouton.", ephemeral=True)
+        return
+    if not me.guild_permissions.manage_roles:
+        await inter.response.send_message(
+            "Il me manque la permission **Gérer les rôles** (Paramètres du serveur → Rôles → mon rôle).",
+            ephemeral=True)
+        return
+    if role >= me.top_role:
+        await inter.response.send_message(
+            f"Le rôle {role.mention} est au-dessus de mon rôle. Dans Paramètres du serveur → Rôles, "
+            f"glisse mon rôle **au-dessus** de {role.mention}, puis réessaie.",
+            ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        return
+    if role.permissions.administrator or role.permissions.manage_guild:
+        await inter.response.send_message(
+            "Par sécurité, je ne propose pas un rôle d'officier ou d'administrateur en libre-service.",
+            ephemeral=True)
+        return
+    buttons = db.panel_buttons(panneau_id)
+    if len(buttons) >= 25 and not db.panel_has_role(panneau_id, role.id):
+        await inter.response.send_message("Un panneau peut avoir 25 boutons au maximum.", ephemeral=True)
+        return
+    emoji = emoji.strip() if emoji else None
+    old = next((b for b in buttons if b["role_id"] == role.id), None)
+    status = db.set_panel_button(panneau_id, role.id, texte or role.name[:80], emoji,
+                                 couleur.value if couleur else (old["style"] if old else "vert"))
+    await inter.response.defer(ephemeral=True)
+    try:
+        ok = await refresh_panel(db.get_panel(panneau_id))
+    except discord.HTTPException:
+        # emoji refusé par Discord : on remet comme avant
+        if old:
+            db.set_panel_button(panneau_id, role.id, old["label"], old["emoji"], old["style"])
+        else:
+            db.remove_panel_button(panneau_id, role.id)
+        await inter.followup.send("Discord a refusé cet emoji. Utilise un emoji normal (ex. ⚔️) "
+                                  "ou un emoji de ce serveur.", ephemeral=True)
+        return
+    txt = (f"✅ Bouton {'ajouté' if status == 'ajoute' else 'modifié'} : {role.mention} "
+           f"sur le panneau #{panneau_id}.")
+    if not ok:
+        txt += f"\n⚠️ Le message du panneau a disparu : utilise `/roles reposter panneau_id:{panneau_id}`."
+    await inter.followup.send(txt, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+@roles.command(name="retirer", description="Enlever un bouton de rôle d'un panneau")
+@app_commands.describe(panneau_id="Le numéro du panneau", role="Le rôle à enlever du panneau")
+async def ro_retirer(inter: discord.Interaction, panneau_id: int, role: discord.Role):
+    p = await check_panel(inter, panneau_id)
+    if not p:
+        return
+    if not db.remove_panel_button(panneau_id, role.id):
+        await inter.response.send_message("Ce rôle n'est pas sur ce panneau.", ephemeral=True)
+        return
+    await inter.response.defer(ephemeral=True)
+    await refresh_panel(p)
+    await inter.followup.send(
+        f"➖ {role.mention} n'est plus sur le panneau #{panneau_id}. Les membres qui l'ont le gardent.",
+        ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+@roles.command(name="modifier", description="Changer le titre, le texte ou l'image d'un panneau")
+@app_commands.describe(panneau_id="Le numéro du panneau", titre="Nouveau titre au-dessus",
+                       texte="Nouveau texte dans l'encadré",
+                       image="Nouveau lien d'image (écris « aucune » pour remettre le logo du serveur)")
+async def ro_modifier(inter: discord.Interaction, panneau_id: int,
+                      titre: app_commands.Range[str, 1, 200] | None = None,
+                      texte: app_commands.Range[str, 1, 1000] | None = None,
+                      image: str | None = None):
+    p = await check_panel(inter, panneau_id)
+    if not p:
+        return
+    if image and image.lower() == "aucune":
+        image = ""
+    if not good_image(image):
+        await inter.response.send_message("L'image doit être un lien qui commence par https://", ephemeral=True)
+        return
+    await inter.response.defer(ephemeral=True)
+    old = dict(p)
+    db.update_panel_text(panneau_id, titre, texte, image)
+    try:
+        ok = await refresh_panel(db.get_panel(panneau_id))
+    except discord.HTTPException:
+        db.update_panel_text(panneau_id, old["title"], old["description"], old["image"] or "")
+        await inter.followup.send("Discord a refusé ce changement (vérifie le lien de l'image).", ephemeral=True)
+        return
+    await inter.followup.send("✅ Panneau mis à jour." if ok else
+                              f"⚠️ Le message a disparu : `/roles reposter panneau_id:{panneau_id}`.",
+                              ephemeral=True)
+
+
+@roles.command(name="reposter", description="Reposter un panneau (si le message a été supprimé ou pour le déplacer)")
+@app_commands.describe(panneau_id="Le numéro du panneau", salon="Nouveau salon (le même si vide)")
+async def ro_reposter(inter: discord.Interaction, panneau_id: int, salon: discord.TextChannel | None = None):
+    p = await check_panel(inter, panneau_id)
+    if not p:
+        return
+    ch = salon or client.get_channel(p["channel_id"])
+    if ch is None:
+        await inter.response.send_message("Indique un salon.", ephemeral=True)
+        return
+    await inter.response.defer(ephemeral=True)
+    old = await panel_message(p)
+    msg = await ch.send(**panel_message_kwargs(p))
+    db.set_panel_message(panneau_id, ch.id, msg.id)
+    if old:
+        try:
+            await old.delete()
+        except discord.HTTPException:
+            pass
+    await inter.followup.send(f"✅ Panneau #{panneau_id} reposté dans {ch.mention}.", ephemeral=True)
+
+
+@roles.command(name="liste", description="Voir tous les panneaux de rôles")
+async def ro_liste(inter: discord.Interaction):
+    ps = db.panels(inter.guild_id)
+    if not ps:
+        await inter.response.send_message("Aucun panneau. Crée-en un avec `/roles creer`.", ephemeral=True)
+        return
+    lines = []
+    for p in ps:
+        rs = " ".join(f"<@&{b['role_id']}>" for b in db.panel_buttons(p["id"])) or "aucun rôle"
+        lines.append(f"**#{p['id']}** {p['title'] or DEFAULT_PANEL_TITLE} — <#{p['channel_id']}> — {rs}")
+    await inter.response.send_message("\n".join(lines)[:2000], ephemeral=True,
+                                      allowed_mentions=discord.AllowedMentions.none())
+
+
+@roles.command(name="supprimer", description="Supprimer un panneau et son message (les membres gardent leurs rôles)")
+@app_commands.describe(panneau_id="Le numéro du panneau", confirmer="Mets True pour confirmer")
+async def ro_supprimer(inter: discord.Interaction, panneau_id: int, confirmer: bool):
+    p = await check_panel(inter, panneau_id)
+    if not p:
+        return
+    if not confirmer:
+        await inter.response.send_message("Mets `confirmer:True` pour supprimer le panneau.", ephemeral=True)
+        return
+    await inter.response.defer(ephemeral=True)
+    msg = await panel_message(p)
+    if msg:
+        try:
+            await msg.delete()
+        except discord.HTTPException:
+            pass
+    db.delete_panel(panneau_id)
+    await inter.followup.send(f"🗑️ Panneau #{panneau_id} supprimé. Les membres gardent leurs rôles.",
+                              ephemeral=True)
+
+
+for grp in (gestion, raid, enchere, joueur, roles):
     tree.add_command(grp)
 
 
 # ================================================================ démarrage
 @client.event
 async def setup_hook():
-    client.add_dynamic_items(BidButton)
+    client.add_dynamic_items(BidButton, RoleButton)
     if GUILD_ID:
         guild = discord.Object(id=int(GUILD_ID))
         tree.copy_global_to(guild=guild)
