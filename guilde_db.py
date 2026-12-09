@@ -100,6 +100,13 @@ class GuildDB:
             "SELECT user_id, amount FROM balances WHERE guild_id=? AND user_id<>? "
             "ORDER BY amount DESC LIMIT ?", (g, BANQUE, limit)).fetchall()
 
+    def players_total(self, g):
+        """Somme des soldes de tous les joueurs (sans la banque) et nombre de joueurs."""
+        r = self.c.execute(
+            "SELECT COALESCE(SUM(amount),0), COUNT(*) FROM balances WHERE guild_id=? AND user_id<>? "
+            "AND amount<>0", (g, BANQUE)).fetchone()
+        return r[0], r[1]
+
     def debts(self, g):
         """Les membres qui doivent de l'argent à la guilde (solde négatif)."""
         return self.c.execute(

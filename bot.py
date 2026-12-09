@@ -286,7 +286,10 @@ async def classement(inter: discord.Interaction):
     lines = [f"{medals[i] if i < 3 else f'`{i + 1}.`'} <@{r['user_id']}> : {m(r['amount'])}"
              for i, r in enumerate(rows)]
     bank = db.balance(inter.guild_id, BANQUE)
+    total, n = db.players_total(inter.guild_id)
     e = discord.Embed(title="🏆 Classement", description="\n".join(lines), color=0xF1C40F)
+    e.add_field(name="💰 Total chez les joueurs",
+                value=f"{m(total)} ({n} joueur{'s' if n > 1 else ''})", inline=False)
     e.set_footer(text=f"Banque de guilde : {bank} {MONNAIE}")
     await inter.response.send_message(embed=e, allowed_mentions=discord.AllowedMentions.none())
 

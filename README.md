@@ -25,7 +25,7 @@ Sécurités incluses :
 | commande | ce qu'elle fait |
 |---|---|
 | `/bal [membre]` | voir une balance (un solde) |
-| `/classement` | les plus riches + la banque de guilde |
+| `/classement` | les plus riches + le total de silver de tous les joueurs + la banque de guilde |
 | `/historique [membre]` | les derniers gains et dépenses |
 | `/encheres` | les enchères en cours |
 | `/encherir <n°> <montant>` | miser (on peut aussi cliquer sur les boutons) |
