@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS role_buttons(
 # Colonnes ajoutées après coup : on les AJOUTE seulement si elles manquent (jamais rien d'effacé).
 NEW_COLUMNS = {
     "auctions": [("mode", "TEXT DEFAULT 'mises'"), ("loot_total", "INTEGER"),
-                 ("repairs", "INTEGER"), ("remise", "TEXT")],
+                 ("repairs", "INTEGER"), ("remise", "TEXT"), ("silverbags", "INTEGER DEFAULT 0")],
     "role_panels": [("image", "TEXT")],
     "role_buttons": [("style", "TEXT DEFAULT 'vert'")],
 }
@@ -504,6 +504,15 @@ class GuildDB:
         return [r["id"] for r in self.c.execute(
             "SELECT id FROM auctions WHERE status='open' AND end_at<=?", (now,))]
 
+    def add_silverbags(self, g, aid, amount):
+        """Ajoute des silverbags au partage d'une enchère en cours (pas dans le prix du tab)."""
+        a = self.get_auction(aid, g)
+        if not a or a["status"] != "open":
+            return "absente", a
+        with self.c:
+            self.c.execute("UPDATE auctions SET silverbags=COALESCE(silverbags,0)+? WHERE id=?", (amount, aid))
+        return "ok", self.get_auction(aid)
+
     def finish(self, aid):
         """Termine l'enchère. Le gagnant paie en jeu (sa balance ne bouge pas) ;
         le prix est partagé entre les membres du raid (crédité sur leur balance)."""
@@ -519,25 +528,29 @@ class GuildDB:
             top = self.top_bid(aid)
             ents = []
             winner, price = (top["user_id"], top["amount"]) if top else (None, 0)
-        if winner is None:
-            with self.c:
-                self.c.execute("UPDATE auctions SET status='unsold' WHERE id=?", (aid,))
-            return {"status": "unsold", "item": a["item"], "mode": a["mode"]}
-
+        bags = a["silverbags"] or 0
         members = self.members(a["raid_id"])
-        share = price // len(members) if members else 0
-        rest = price - share * len(members)
+        # les silverbags sont partagés même si le tab n'est pas vendu
+        payout = (price if winner is not None else 0) + bags
+        share = payout // len(members) if members else 0
+        rest = payout - share * len(members)
         label = f"enchère #{aid} : {a['item']}"
         with self.c:
-            for m in members:
-                self._add(g, m, share, f"part {label}")
-            if rest:
-                self._add(g, BANQUE, rest, f"reste {label}")
-            self.c.execute("UPDATE auctions SET status='done', winner_id=?, price=? WHERE id=?",
-                           (winner, price, aid))
-        return {"status": "done", "item": a["item"], "winner": winner, "price": price,
-                "mode": a["mode"], "entrants": len(ents),
-                "members": members, "share": share, "rest": rest}
+            if payout:
+                for m in members:
+                    self._add(g, m, share, f"part {label}")
+                if rest:
+                    self._add(g, BANQUE, rest, f"reste {label}")
+            if winner is None:
+                self.c.execute("UPDATE auctions SET status='unsold' WHERE id=?", (aid,))
+            else:
+                self.c.execute("UPDATE auctions SET status='done', winner_id=?, price=? WHERE id=?",
+                               (winner, price, aid))
+        res = {"item": a["item"], "mode": a["mode"], "bags": bags, "payout": payout,
+               "members": members, "share": share, "rest": rest}
+        if winner is None:
+            return {"status": "unsold", **res}
+        return {"status": "done", "winner": winner, "price": price, "entrants": len(ents), **res}
 
     def reset_auctions(self, g):
         """Efface toutes les enchères terminées du serveur et repart au numéro 1.

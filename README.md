@@ -52,6 +52,7 @@ Sécurités incluses :
 | `/enchere lancer ... mode:Prix fixe + tirage au sort` | **tirage au sort** : les joueurs cliquent « Je participe », un gagnant est tiré au sort à la fin et paie le prix fixe |
 | `/enchere lancer ... total_loot:<valeur> [reparations] [remise]` | le prix est **calculé tout seul** : (total loot − réparations) − 18 % (Ville) ou − 22,5 % (HO). C'est la mise de départ (mises) ou le prix fixe (tirage) |
 | `/enchere ajouter <n°> <montant>` | **ajouter un montant au total du loot** d'un lootsplit en cours : le prix est recalculé (réparations et remise comprises) et le message mis à jour |
+| `/enchere silverbag <n°> <montant>` | ajoute des **silverbags au payout** : ils ne changent **pas** le prix du tab, mais sont partagés entre les joueurs du raid à la fin (même si personne n'achète) |
 | `/enchere finir <n°>` | terminer tout de suite |
 | `/enchere annuler <n°>` | annuler (personne ne paie) |
 | `/enchere reset True` | effacer l’historique des enchères, la prochaine repart au n°1 (soldes inchangés) |

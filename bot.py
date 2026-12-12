@@ -82,6 +82,10 @@ def auction_embed(a):
             name, pct = REMISES[a["remise"]]
             calc = f"({calc}) − {pct / 10:g} % ({name})".replace(".", ",")
         e.add_field(name="Calcul du prix", value=f"{calc} = {m(a['min_bid'])}", inline=False)
+    bags = a["silverbags"] or 0
+    if bags:
+        e.add_field(name="💰 Silverbags", inline=False,
+                    value=f"{m(bags)} : pas dans le prix du tab, partagés entre les joueurs du raid")
     if tirage and a["status"] == "open":
         ents = db.entries(a["id"])
         e.add_field(name="Prix fixe", value=m(a["min_bid"]))
@@ -102,10 +106,12 @@ def auction_embed(a):
     elif a["status"] == "done":
         e.add_field(name="Gagnant" + (" (tiré au sort)" if tirage else ""),
                     value=f"<@{a['winner_id']}> pour {m(a['price'])}")
-        share = a["price"] // len(members) if members else 0
+        share = (a["price"] + bags) // len(members) if members else 0
         e.add_field(name="Partage", value=f"{m(share)} par participant")
     elif a["status"] == "unsold":
         e.description = "Personne ne s'est inscrit." if tirage else "Personne n'a misé."
+        if bags and members:
+            e.add_field(name="Partage", value=f"{m(bags // len(members))} par participant (silverbags)")
     else:
         e.description = "Enchère annulée."
     return e
@@ -214,15 +220,24 @@ async def close_auction(aid):
     if ch:
         if res["status"] == "unsold":
             if res["mode"] == "tirage":
-                await ch.send(f"⌛ Tirage #{aid} **{res['item']}** : personne ne s'est inscrit.")
+                txt = f"⌛ Tirage #{aid} **{res['item']}** : personne ne s'est inscrit."
             else:
-                await ch.send(f"⌛ Enchère #{aid} **{res['item']}** : personne n'a misé.")
+                txt = f"⌛ Enchère #{aid} **{res['item']}** : personne n'a misé."
+            if res["payout"]:
+                txt += (f"\n💰 Les silverbags ({m(res['bags'])}) sont quand même partagés : "
+                        f"{len(res['members'])} participants reçoivent chacun {m(res['share'])}.")
+                if res["rest"]:
+                    txt += f" (reste de {m(res['rest'])} pour la banque de guilde)"
+            await ch.send(txt)
         else:
             txt = ""
             if res["mode"] == "tirage":
                 txt = f"🎲 Tirage au sort parmi **{res['entrants']}** inscrit(s)...\n"
-            txt += (f"🎉 <@{res['winner']}> remporte **{res['item']}** pour {m(res['price'])} !\n"
-                   f"💰 {len(res['members'])} participants reçoivent chacun {m(res['share'])}.")
+            txt += f"🎉 <@{res['winner']}> remporte **{res['item']}** pour {m(res['price'])} !\n"
+            if res["bags"]:
+                txt += (f"💰 Payout : {m(res['price'])} + {m(res['bags'])} de silverbags = "
+                        f"{m(res['payout'])}.\n")
+            txt += f"💰 {len(res['members'])} participants reçoivent chacun {m(res['share'])}."
             if res["rest"]:
                 txt += f" (reste de {m(res['rest'])} pour la banque de guilde)"
             txt += f"\n🧾 <@{res['winner']}> paie {m(res['price'])} **en jeu** à un officier."
@@ -636,6 +651,27 @@ async def e_ajouter(inter: discord.Interaction, enchere_id: int,
         f"➕ {m(montant)} ajouté au loot de **{a['item']}** (#{enchere_id}).\n"
         f"Total du loot : {m(before['loot_total'])} → {m(a['loot_total'])}\n"
         f"{quoi} : {m(before['min_bid'])} → {m(a['min_bid'])}")
+
+
+@enchere.command(name="silverbag",
+                 description="Ajouter des silverbags au payout (pas dans le prix du tab, partagés entre les joueurs)")
+@app_commands.describe(enchere_id="Numéro de l'enchère ou du tirage (#)",
+                       montant="Montant des silverbags à partager")
+async def e_silverbag(inter: discord.Interaction, enchere_id: int,
+                      montant: app_commands.Range[int, 1]):
+    async with lock:
+        res, a = db.add_silverbags(inter.guild_id, enchere_id, montant)
+    if res != "ok":
+        await inter.response.send_message("Pas d'enchère ouverte avec ce numéro.", ephemeral=True)
+        return
+    await refresh_message(a)
+    n = len(db.members(a["raid_id"]))
+    txt = (f"💰 {m(montant)} de silverbags ajouté au payout de **{a['item']}** (#{enchere_id}).\n"
+           f"Total des silverbags : {m(a['silverbags'])}. Le prix du tab ne change pas "
+           f"({m(a['min_bid'])}).")
+    if n:
+        txt += f"\nÀ la fin, ils seront partagés entre les {n} joueurs du raid, même si personne n'achète."
+    await inter.response.send_message(txt)
 
 
 @enchere.command(name="finir", description="Terminer une enchère tout de suite")
