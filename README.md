@@ -66,8 +66,8 @@ Sécurités incluses :
 | `/roles retirer <n°> @rôle` / `/roles modifier <n°> [titre] [texte] [image]` | enlever un bouton / changer le texte ou l'image |
 | `/roles reposter <n°> [#salon]` / `/roles liste` / `/roles supprimer <n°> True` | reposter (ou déplacer) le panneau / voir les panneaux / le supprimer (les membres gardent leurs rôles) |
 | `/salon-objectifs #salon [@rôle]` | (officiers) choisir le salon où sont postés les objectifs, et un rôle à mentionner |
-| `/objectif vortex <rareté> <zone> [timer] [note]` / `/objectif orbe ...` | signaler un vortex ou un orbe de puissance (Peu Commun, Rare, Épique, Légendaire) |
-| `/objectif node <tier> <ressource> <zone> [timer] [note]` | signaler un node 4.4 à 8.4 ; la ressource est obligatoire (bois, minerai, pierre, fibre, peau) |
+| `/objectif vortex <rareté> <zone> <timer> [note]` / `/objectif orbe ...` | signaler un vortex ou un orbe de puissance (Peu Commun, Rare, Épique, Légendaire) |
+| `/objectif node <tier> <ressource> <zone> <timer> [note]` | signaler un node 4.4 à 8.4 ; la ressource est obligatoire (bois, minerai, pierre, fibre, peau) |
 | `/objectif liste` | les objectifs en cours. Le timer (`25`, `1h20`, `12:30`...) affiche un compte à rebours ; à la fin le message passe en « Timer fini ». Bouton « Pris / terminé » pour celui qui l'a signalé ou un officier |
 
 ## Liens Discord ↔ Albion

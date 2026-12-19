@@ -1434,22 +1434,22 @@ async def post_objective(inter, kind, zone, timer, note, rarity=None, tier=None,
 
 @objectif.command(name="vortex", description="Signaler un vortex de puissance")
 @app_commands.describe(rarete="La rareté du vortex", zone="La zone (ex. Murdergulch Cross)",
-                       timer="Temps restant : 25 (minutes), 1h20, 12:30... (facultatif)",
+                       timer="Temps restant : 25 (minutes), 1h20, 12:30, 45s",
                        note="Une précision (facultatif)")
 @app_commands.choices(rarete=RARETE_CHOIX)
 async def o_vortex(inter: discord.Interaction, rarete: app_commands.Choice[str],
-                   zone: app_commands.Range[str, 1, 100], timer: str | None = None,
+                   zone: app_commands.Range[str, 1, 100], timer: app_commands.Range[str, 1, 20],
                    note: app_commands.Range[str, 1, 300] | None = None):
     await post_objective(inter, "vortex", zone, timer, note, rarity=rarete.value)
 
 
 @objectif.command(name="orbe", description="Signaler un orbe de puissance")
 @app_commands.describe(rarete="La rareté de l'orbe", zone="La zone (ex. Murdergulch Cross)",
-                       timer="Temps restant : 25 (minutes), 1h20, 12:30... (facultatif)",
+                       timer="Temps restant : 25 (minutes), 1h20, 12:30, 45s",
                        note="Une précision (facultatif)")
 @app_commands.choices(rarete=RARETE_CHOIX)
 async def o_orbe(inter: discord.Interaction, rarete: app_commands.Choice[str],
-                 zone: app_commands.Range[str, 1, 100], timer: str | None = None,
+                 zone: app_commands.Range[str, 1, 100], timer: app_commands.Range[str, 1, 20],
                  note: app_commands.Range[str, 1, 300] | None = None):
     await post_objective(inter, "orbe", zone, timer, note, rarity=rarete.value)
 
@@ -1457,12 +1457,12 @@ async def o_orbe(inter: discord.Interaction, rarete: app_commands.Choice[str],
 @objectif.command(name="node", description="Signaler un node de ressource")
 @app_commands.describe(tier="Le tier du node", ressource="Le type de ressource",
                        zone="La zone (ex. Murdergulch Cross)",
-                       timer="Temps restant : 25 (minutes), 1h20, 12:30... (facultatif)",
+                       timer="Temps restant : 25 (minutes), 1h20, 12:30, 45s",
                        note="Une précision (facultatif)")
 @app_commands.choices(tier=TIER_CHOIX, ressource=RESSOURCE_CHOIX)
 async def o_node(inter: discord.Interaction, tier: app_commands.Choice[str],
                  ressource: app_commands.Choice[str], zone: app_commands.Range[str, 1, 100],
-                 timer: str | None = None,
+                 timer: app_commands.Range[str, 1, 20],
                  note: app_commands.Range[str, 1, 300] | None = None):
     await post_objective(inter, "node", zone, timer, note, tier=tier.value, resource=ressource.value)
 
