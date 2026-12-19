@@ -1455,17 +1455,16 @@ async def o_orbe(inter: discord.Interaction, rarete: app_commands.Choice[str],
 
 
 @objectif.command(name="node", description="Signaler un node de ressource")
-@app_commands.describe(tier="Le tier du node", zone="La zone (ex. Murdergulch Cross)",
-                       ressource="Le type de ressource (facultatif)",
+@app_commands.describe(tier="Le tier du node", ressource="Le type de ressource",
+                       zone="La zone (ex. Murdergulch Cross)",
                        timer="Temps restant : 25 (minutes), 1h20, 12:30... (facultatif)",
                        note="Une précision (facultatif)")
 @app_commands.choices(tier=TIER_CHOIX, ressource=RESSOURCE_CHOIX)
 async def o_node(inter: discord.Interaction, tier: app_commands.Choice[str],
-                 zone: app_commands.Range[str, 1, 100],
-                 ressource: app_commands.Choice[str] | None = None, timer: str | None = None,
+                 ressource: app_commands.Choice[str], zone: app_commands.Range[str, 1, 100],
+                 timer: str | None = None,
                  note: app_commands.Range[str, 1, 300] | None = None):
-    await post_objective(inter, "node", zone, timer, note, tier=tier.value,
-                         resource=ressource.value if ressource else None)
+    await post_objective(inter, "node", zone, timer, note, tier=tier.value, resource=ressource.value)
 
 
 @objectif.command(name="liste", description="Voir les objectifs en cours")
