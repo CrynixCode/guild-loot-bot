@@ -42,6 +42,12 @@ CREATE TABLE IF NOT EXISTS entries(
 CREATE TABLE IF NOT EXISTS role_panels(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, channel_id INTEGER,
     message_id INTEGER, title TEXT, description TEXT, created_at REAL);
+CREATE TABLE IF NOT EXISTS obj_config(
+    guild_id INTEGER PRIMARY KEY, channel_id INTEGER, role_id INTEGER);
+CREATE TABLE IF NOT EXISTS objectives(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, channel_id INTEGER, message_id INTEGER,
+    kind TEXT, rarity TEXT, tier TEXT, resource TEXT, zone TEXT, note TEXT, user_id INTEGER,
+    created_at REAL, end_at REAL, status TEXT DEFAULT 'open');
 CREATE TABLE IF NOT EXISTS role_buttons(
     panel_id INTEGER, role_id INTEGER, label TEXT, emoji TEXT, position INTEGER,
     PRIMARY KEY(panel_id, role_id));
@@ -198,6 +204,56 @@ class GuildDB:
         return self.c.execute(
             "SELECT * FROM link_history WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT ?",
             (g, u, limit)).fetchall()
+
+    # ------------------------------------------------------------- objectifs
+    def obj_config(self, g):
+        return self.c.execute("SELECT * FROM obj_config WHERE guild_id=?", (g,)).fetchone()
+
+    def set_obj_config(self, g, channel_id, role_id):
+        with self.c:
+            self.c.execute("INSERT INTO obj_config(guild_id, channel_id, role_id) VALUES(?,?,?) "
+                           "ON CONFLICT(guild_id) DO UPDATE SET channel_id=excluded.channel_id, "
+                           "role_id=excluded.role_id", (g, channel_id, role_id))
+
+    def add_objective(self, g, channel_id, kind, rarity, tier, resource, zone, note, user_id, end_at):
+        with self.c:
+            cur = self.c.execute(
+                "INSERT INTO objectives(guild_id, channel_id, kind, rarity, tier, resource, zone, note, "
+                "user_id, created_at, end_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (g, channel_id, kind, rarity, tier, resource, zone, note, user_id, time.time(), end_at))
+        return cur.lastrowid
+
+    def set_objective_message(self, oid, message_id):
+        with self.c:
+            self.c.execute("UPDATE objectives SET message_id=? WHERE id=?", (message_id, oid))
+
+    def get_objective(self, oid, g=None):
+        row = self.c.execute("SELECT * FROM objectives WHERE id=?", (oid,)).fetchone()
+        if row and g is not None and row["guild_id"] != g:
+            return None
+        return row
+
+    def close_objective(self, oid, status):
+        """status = 'done' (pris / fini) ou 'expired' (timer fini). Renvoie True si c'était ouvert."""
+        with self.c:
+            return self.c.execute("UPDATE objectives SET status=? WHERE id=? AND status='open'",
+                                  (status, oid)).rowcount > 0
+
+    def open_objectives(self, g):
+        return self.c.execute("SELECT * FROM objectives WHERE guild_id=? AND status='open' "
+                              "ORDER BY COALESCE(end_at, 9e18), id", (g,)).fetchall()
+
+    def due_objectives(self, now=None):
+        now = now or time.time()
+        return [r["id"] for r in self.c.execute(
+            "SELECT id FROM objectives WHERE status='open' AND end_at IS NOT NULL AND end_at<=?", (now,))]
+
+    def stale_objectives(self, max_age=6 * 3600, now=None):
+        """Objectifs sans timer encore ouverts après 6 h : on les ferme tout seuls."""
+        now = now or time.time()
+        return [r["id"] for r in self.c.execute(
+            "SELECT id FROM objectives WHERE status='open' AND end_at IS NULL AND created_at<=?",
+            (now - max_age,))]
 
     # ---------------------------------------------------------- rôles-réaction
     def create_panel(self, g, channel_id, title, description):

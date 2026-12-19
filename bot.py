@@ -5,6 +5,7 @@ Lancer :  python bot.py      (le token se met dans le fichier .env, voir LISEZMO
 import asyncio
 import os
 import re
+import time
 
 import discord
 from discord import app_commands
@@ -1265,14 +1266,254 @@ async def ro_supprimer(inter: discord.Interaction, panneau_id: int, confirmer: b
                               ephemeral=True)
 
 
-for grp in (gestion, raid, enchere, joueur, roles):
+# ================================================================ objectifs (vortex, orbes, nodes)
+RARETES = {  # nom affiché, couleur
+    "peu_commun": ("Peu Commun", 0x2ECC71),
+    "rare": ("Rare", 0x3498DB),
+    "epique": ("Épique", 0x9B59B6),
+    "legendaire": ("Légendaire", 0xF1C40F),
+}
+RARETE_CHOIX = [app_commands.Choice(name=v[0], value=k) for k, v in RARETES.items()]
+TIERS = {"4.4": 0x3B82F6, "5.4": 0xE74C3C, "6.4": 0xE67E22, "7.4": 0xF1C40F, "8.4": 0xECF0F1}
+TIER_CHOIX = [app_commands.Choice(name=t, value=t) for t in TIERS]
+RESSOURCES = {"bois": ("Bois", "🪵"), "minerai": ("Minerai", "⛏️"), "pierre": ("Pierre", "🪨"),
+              "fibre": ("Fibre", "🌿"), "peau": ("Peau", "🦌")}
+RESSOURCE_CHOIX = [app_commands.Choice(name=v[0], value=k) for k, v in RESSOURCES.items()]
+OBJ_TYPES = {"vortex": ("🌀", "Vortex de puissance"), "orbe": ("🔮", "Orbe de puissance"),
+             "node": ("⛏️", "Node de ressource")}
+
+
+def parse_timer(txt):
+    """'25' = 25 min · '25m' · '1h20' · '1h' · '45s' · '12:30' = 12 min 30 · '1:05:00' = 1 h 05.
+    Renvoie un nombre de secondes, ou None si on ne comprend pas."""
+    t = txt.strip().lower().replace(" ", "")
+    if not t:
+        return None
+    if re.fullmatch(r"\d+", t):
+        return int(t) * 60
+    if re.fullmatch(r"\d+:\d{1,2}", t):
+        a, b = t.split(":")
+        return int(a) * 60 + int(b)
+    if re.fullmatch(r"\d+:\d{1,2}:\d{1,2}", t):
+        h, mi, se = t.split(":")
+        return int(h) * 3600 + int(mi) * 60 + int(se)
+    mt = re.fullmatch(r"(\d+)h(\d+)", t)  # 1h20
+    if mt:
+        return int(mt[1]) * 3600 + int(mt[2]) * 60
+    mt = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)(?:min|mn|m))?(?:(\d+)s)?", t)
+    if mt and any(mt.groups()):
+        h, mi, se = (int(x) if x else 0 for x in mt.groups())
+        return h * 3600 + mi * 60 + se
+    return None
+
+
+def objective_title(o):
+    emoji, name = OBJ_TYPES[o["kind"]]
+    if o["kind"] == "node":
+        res = RESSOURCES.get(o["resource"])
+        return f"{res[1] if res else emoji} Node {o['tier']}" + (f" : {res[0]}" if res else "")
+    return f"{emoji} {name} {RARETES[o['rarity']][0]}"
+
+
+def objective_embed(o):
+    color = TIERS.get(o["tier"], 0x95A5A6) if o["kind"] == "node" else RARETES[o["rarity"]][1]
+    if o["status"] != "open":
+        color = 0x4F545C
+    e = discord.Embed(title=objective_title(o), color=color)
+    e.add_field(name="📍 Zone", value=o["zone"])
+    if o["status"] == "open":
+        if o["end_at"]:
+            e.add_field(name="⏳ Fin", value=f"<t:{int(o['end_at'])}:R> (à <t:{int(o['end_at'])}:t>)")
+        else:
+            e.add_field(name="⏳ Fin", value="timer non indiqué")
+    else:
+        e.add_field(name="⏳ Statut", value="✅ Pris / terminé" if o["status"] == "done" else "⌛ Timer fini")
+    e.add_field(name="👤 Signalé par", value=f"<@{o['user_id']}>")
+    if o["note"]:
+        e.add_field(name="📝 Note", value=o["note"], inline=False)
+    e.set_footer(text=f"Objectif #{o['id']} • /objectif pour en signaler un")
+    return e
+
+
+class ObjButton(discord.ui.DynamicItem[discord.ui.Button], template=r"obj:(?P<oid>\d+)"):
+    """Bouton « Pris / terminé » sous un objectif. Marche après un redémarrage."""
+
+    def __init__(self, oid: int):
+        super().__init__(discord.ui.Button(label="Pris / terminé", emoji="✅",
+                                           style=discord.ButtonStyle.secondary, custom_id=f"obj:{oid}"))
+        self.oid = oid
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["oid"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        o = db.get_objective(self.oid, interaction.guild_id)
+        if not o or o["status"] != "open":
+            await interaction.response.send_message("Cet objectif est déjà terminé.", ephemeral=True)
+            return
+        officer = interaction.user.guild_permissions.manage_guild
+        if interaction.user.id != o["user_id"] and not officer:
+            await interaction.response.send_message(
+                "Seul celui qui l'a signalé (ou un officier) peut le marquer terminé.", ephemeral=True)
+            return
+        db.close_objective(self.oid, "done")
+        o = db.get_objective(self.oid)
+        await interaction.response.edit_message(embed=objective_embed(o), view=None)
+
+
+def objective_view(oid):
+    v = discord.ui.View(timeout=None)
+    v.add_item(ObjButton(oid))
+    return v
+
+
+async def end_objective(oid, status):
+    if not db.close_objective(oid, status):
+        return
+    o = db.get_objective(oid)
+    ch = client.get_channel(o["channel_id"])
+    if ch is None or not o["message_id"]:
+        return
+    try:
+        msg = await ch.fetch_message(o["message_id"])
+        await msg.edit(embed=objective_embed(o), view=None)
+    except discord.HTTPException:
+        pass
+
+
+@tasks.loop(seconds=15)
+async def objective_clock():
+    for oid in db.due_objectives():
+        await end_objective(oid, "expired")
+    for oid in db.stale_objectives():
+        await end_objective(oid, "expired")
+
+
+@objective_clock.before_loop
+async def _wait_ready():
+    await client.wait_until_ready()
+
+
+objectif = app_commands.Group(name="objectif", description="Signaler un vortex, un orbe ou un node",
+                              guild_only=True)
+
+
+async def post_objective(inter, kind, zone, timer, note, rarity=None, tier=None, resource=None):
+    cfg = db.obj_config(inter.guild_id)
+    ch = inter.guild.get_channel(cfg["channel_id"]) if cfg else None
+    if ch is None:
+        await inter.response.send_message(
+            "Aucun salon d'objectifs n'est réglé. Un officier doit faire `/salon-objectifs`.", ephemeral=True)
+        return
+    end_at = None
+    if timer:
+        secs = parse_timer(timer)
+        if secs is None or secs <= 0 or secs > 24 * 3600:
+            await inter.response.send_message(
+                "Je ne comprends pas le timer. Exemples : `25` (minutes), `1h20`, `12:30` (12 min 30), `45s`.",
+                ephemeral=True)
+            return
+        end_at = time.time() + secs
+    oid = db.add_objective(inter.guild_id, ch.id, kind, rarity, tier, resource, zone[:100],
+                           note[:300] if note else None, inter.user.id, end_at)
+    o = db.get_objective(oid)
+    role = inter.guild.get_role(cfg["role_id"]) if cfg["role_id"] else None
+    try:
+        msg = await ch.send(content=role.mention if role else None, embed=objective_embed(o),
+                            view=objective_view(oid),
+                            allowed_mentions=discord.AllowedMentions(roles=[role] if role else []))
+    except discord.HTTPException:
+        db.close_objective(oid, "expired")
+        await inter.response.send_message(f"Je ne peux pas écrire dans {ch.mention}.", ephemeral=True)
+        return
+    db.set_objective_message(oid, msg.id)
+    await inter.response.send_message(f"✅ Signalé dans {ch.mention} : **{objective_title(o)}** à {o['zone']}.",
+                                      ephemeral=True)
+
+
+@objectif.command(name="vortex", description="Signaler un vortex de puissance")
+@app_commands.describe(rarete="La rareté du vortex", zone="La zone (ex. Murdergulch Cross)",
+                       timer="Temps restant : 25 (minutes), 1h20, 12:30... (facultatif)",
+                       note="Une précision (facultatif)")
+@app_commands.choices(rarete=RARETE_CHOIX)
+async def o_vortex(inter: discord.Interaction, rarete: app_commands.Choice[str],
+                   zone: app_commands.Range[str, 1, 100], timer: str | None = None,
+                   note: app_commands.Range[str, 1, 300] | None = None):
+    await post_objective(inter, "vortex", zone, timer, note, rarity=rarete.value)
+
+
+@objectif.command(name="orbe", description="Signaler un orbe de puissance")
+@app_commands.describe(rarete="La rareté de l'orbe", zone="La zone (ex. Murdergulch Cross)",
+                       timer="Temps restant : 25 (minutes), 1h20, 12:30... (facultatif)",
+                       note="Une précision (facultatif)")
+@app_commands.choices(rarete=RARETE_CHOIX)
+async def o_orbe(inter: discord.Interaction, rarete: app_commands.Choice[str],
+                 zone: app_commands.Range[str, 1, 100], timer: str | None = None,
+                 note: app_commands.Range[str, 1, 300] | None = None):
+    await post_objective(inter, "orbe", zone, timer, note, rarity=rarete.value)
+
+
+@objectif.command(name="node", description="Signaler un node de ressource")
+@app_commands.describe(tier="Le tier du node", zone="La zone (ex. Murdergulch Cross)",
+                       ressource="Le type de ressource (facultatif)",
+                       timer="Temps restant : 25 (minutes), 1h20, 12:30... (facultatif)",
+                       note="Une précision (facultatif)")
+@app_commands.choices(tier=TIER_CHOIX, ressource=RESSOURCE_CHOIX)
+async def o_node(inter: discord.Interaction, tier: app_commands.Choice[str],
+                 zone: app_commands.Range[str, 1, 100],
+                 ressource: app_commands.Choice[str] | None = None, timer: str | None = None,
+                 note: app_commands.Range[str, 1, 300] | None = None):
+    await post_objective(inter, "node", zone, timer, note, tier=tier.value,
+                         resource=ressource.value if ressource else None)
+
+
+@objectif.command(name="liste", description="Voir les objectifs en cours")
+async def o_liste(inter: discord.Interaction):
+    rows = db.open_objectives(inter.guild_id)
+    if not rows:
+        await inter.response.send_message("Aucun objectif en cours.", ephemeral=True)
+        return
+    lines = []
+    for o in rows[:25]:
+        fin = f"fin <t:{int(o['end_at'])}:R>" if o["end_at"] else "sans timer"
+        lines.append(f"**#{o['id']}** {objective_title(o)} — {o['zone']} — {fin}")
+    await inter.response.send_message("\n".join(lines)[:2000], ephemeral=True)
+
+
+@tree.command(name="salon-objectifs", description="Choisir le salon où les objectifs sont signalés (officiers)")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.describe(salon="Le salon des objectifs", role="Un rôle à mentionner à chaque objectif (facultatif)")
+async def salon_objectifs(inter: discord.Interaction, salon: discord.TextChannel,
+                          role: discord.Role | None = None):
+    perms = salon.permissions_for(inter.guild.me)
+    if not (perms.view_channel and perms.send_messages and perms.embed_links):
+        await inter.response.send_message(
+            f"Je ne peux pas écrire dans {salon.mention} (il me faut Voir le salon, Envoyer des messages "
+            "et Intégrer des liens).", ephemeral=True)
+        return
+    if role and role.is_default():
+        role = None
+    db.set_obj_config(inter.guild_id, salon.id, role.id if role else None)
+    txt = f"✅ Les objectifs seront postés dans {salon.mention}."
+    if role:
+        txt += f" Le rôle {role.mention} sera mentionné."
+        if not role.mentionable and not inter.guild.me.guild_permissions.mention_everyone:
+            txt += ("\n⚠️ Ce rôle n'est pas mentionnable : active « Autoriser tout le monde à mentionner "
+                    "ce rôle » dans ses paramètres, sinon personne ne sera notifié.")
+    txt += ("\nLes joueurs utilisent `/objectif vortex`, `/objectif orbe` ou `/objectif node`.")
+    await inter.response.send_message(txt, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+for grp in (gestion, raid, enchere, joueur, roles, objectif):
     tree.add_command(grp)
 
 
 # ================================================================ démarrage
 @client.event
 async def setup_hook():
-    client.add_dynamic_items(BidButton, RoleButton)
+    client.add_dynamic_items(BidButton, RoleButton, ObjButton)
     if GUILD_ID:
         guild = discord.Object(id=int(GUILD_ID))
         tree.copy_global_to(guild=guild)
@@ -1280,6 +1521,7 @@ async def setup_hook():
     else:
         await tree.sync()  # partout (peut prendre jusqu'à 1 h la première fois)
     auction_clock.start()
+    objective_clock.start()
 
 
 @client.event
